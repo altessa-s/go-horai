@@ -26,6 +26,11 @@ import (
 // [horai.ErrConcurrentUpdate].
 const MaxUpdateAttempts = transition.MaxUpdateAttempts
 
+// ErrStoredScheduleInvalid reports that the schedule stored on a task, effective or declared, does not parse. It is a
+// fault of the stored data, not of the caller's argument, and does not match [schedule.ErrInvalid]. The operation
+// writes nothing.
+var ErrStoredScheduleInvalid = errors.New("stored task schedule is invalid")
+
 // Controller applies fenced management operations to stored tasks and reads scheduler instance status.
 // It is safe for concurrent use.
 type Controller struct {
@@ -166,9 +171,10 @@ func (c *Controller) SetSchedule(ctx context.Context, id, spec string, expected 
 	})
 }
 
-// ResetSchedule restores the schedule declared in code and recomputes the next run. On a task whose schedule is not
-// overridden it changes no schedule field. A completed task fails with [horai.ErrTaskCompleted] and a one-shot task
-// with [horai.ErrTaskOneShot].
+// ResetSchedule restores the schedule declared in code and recomputes the next run; a declared schedule with no future
+// activation completes the task, as for [Controller.Resume]. A declared schedule that does not parse fails with
+// [ErrStoredScheduleInvalid]. On a task whose schedule is not overridden it changes no schedule field. A completed task fails with
+// [horai.ErrTaskCompleted] and a one-shot task with [horai.ErrTaskOneShot].
 func (c *Controller) ResetSchedule(ctx context.Context, id string, expected int64) (*horai.TaskState, error) {
 	return c.update(ctx, id, expected, func(state *horai.TaskState, now time.Time) error {
 		if err := scheduleRule(state); err != nil {
@@ -180,15 +186,19 @@ func (c *Controller) ResetSchedule(ctx context.Context, id string, expected int6
 		if state.ScheduleOverridden {
 			parsed, err := schedule.Parse(state.DeclaredSchedule)
 			if err != nil {
-				return err
+				return storedInvalid(err)
 			}
 
-			if next = parsed.Next(now); next.IsZero() {
-				return noActivation(state.DeclaredSchedule)
-			}
+			next = parsed.Next(now)
 		}
 
+		overridden := state.ScheduleOverridden
+
 		transition.ResetSchedule(state, now, next)
+
+		if overridden && next.IsZero() {
+			state.Status = horai.TaskStatusCompleted
+		}
 
 		return nil
 	})
@@ -207,7 +217,7 @@ func (c *Controller) RequestRun(ctx context.Context, id string, expected int64) 
 			return refuse(horai.ErrTaskCompleted)
 		case state.Status == horai.TaskStatusDisabled:
 			return refuse(horai.ErrTaskDisabled)
-		case state.RunRequestID != "" || state.RunStartedAt != 0 || state.Status == horai.TaskStatusRunning:
+		case state.RunRequestID != "" || state.RunStartedAt != 0:
 			return refuse(horai.ErrTaskAlreadyDispatched)
 		}
 
@@ -306,14 +316,14 @@ func scheduleRule(state *horai.TaskState) error {
 }
 
 // activate applies the effect shared by Resume and Enable. A periodic task whose stored schedule does not parse is
-// reported as invalid rather than completed.
+// reported with [ErrStoredScheduleInvalid] rather than completed.
 func activate(state *horai.TaskState, now time.Time) error {
 	var next func() time.Time
 
 	if !state.OneShot {
 		parsed, err := schedule.Parse(state.Schedule)
 		if err != nil {
-			return err
+			return storedInvalid(err)
 		}
 
 		next = func() time.Time { return parsed.Next(now) }
@@ -322,6 +332,10 @@ func activate(state *horai.TaskState, now time.Time) error {
 	transition.Activate(state, now, next)
 
 	return nil
+}
+
+func storedInvalid(cause error) error {
+	return fmt.Errorf("%w: %v", ErrStoredScheduleInvalid, cause)
 }
 
 func noActivation(spec string) error {

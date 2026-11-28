@@ -21,8 +21,9 @@
 //   - [horai.ErrRevisionConflict]: the precondition is false; retrying with the same expected cannot succeed.
 //   - [horai.ErrInvalidTransition]: the state of the task refuses the operation. The error also matches the specific
 //     sentinel that names the reason, and nothing was written.
-//   - [schedule.ErrInvalid]: the schedule does not parse or has no future activation. It does not match
+//   - [schedule.ErrInvalid]: the SetSchedule argument does not parse or has no future activation. It does not match
 //     [horai.ErrInvalidTransition].
+//   - [ErrStoredScheduleInvalid]: the schedule stored on the task does not parse; a data fault, nothing is written.
 //   - [horai.ErrConcurrentUpdate]: other writes kept winning for [MaxUpdateAttempts] rounds. Nothing was decided about
 //     the precondition and a retry is safe.
 //

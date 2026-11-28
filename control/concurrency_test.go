@@ -327,55 +327,82 @@ func TestTwoSetSchedulesWithoutExpected(t *testing.T) {
 
 	r := newRig(t)
 	before := r.add()
+	r.gate(2)
 
-	var (
-		mu     sync.Mutex
-		commit []string
-	)
-
-	arrive := make(chan struct{}, 2)
-	proceed := make(chan struct{})
-
-	var arrivals atomic.Int32
-
-	r.fault.BeforeReplaceTaskIf = func(context.Context, *horai.TaskState, horai.TaskFence) error {
-		if arrivals.Add(1) <= 2 {
-			arrive <- struct{}{}
-
-			<-proceed
-		}
-
-		return nil
-	}
-	r.fault.AfterReplaceTaskIf = func(_ context.Context, state *horai.TaskState, _ horai.TaskFence, replaced bool, _ error) {
-		if replaced {
-			mu.Lock()
-
-			commit = append(commit, state.Schedule)
-			mu.Unlock()
-		}
-	}
-
-	go func() {
-		<-arrive
-		<-arrive
-		close(proceed)
-	}()
+	var snapA, snapB *horai.TaskState
 
 	errA, errB := both(
-		func() error { _, err := r.ctl.SetSchedule(t.Context(), "task", "@every 2h", 0); return err },
-		func() error { _, err := r.ctl.SetSchedule(t.Context(), "task", "@every 3h", 0); return err },
+		func() (err error) { snapA, err = r.ctl.SetSchedule(t.Context(), "task", "@every 2h", 0); return err },
+		func() (err error) { snapB, err = r.ctl.SetSchedule(t.Context(), "task", "@every 3h", 0); return err },
 	)
 	require.NoError(t, errA)
 	require.NoError(t, errB)
 
-	require.Len(t, commit, 2, "both writes apply")
+	// Both apply: the snapshots carry fence plus one of consecutive commits, and the later one is the final record.
+	first, last := snapA, snapB
+	if snapA.Revision > snapB.Revision {
+		first, last = snapB, snapA
+	}
 
-	stored := r.get()
-	require.Equal(t, commit[1], stored.Schedule, "the later commit wins")
-	require.Equal(t, before.ConfigRevision+2, stored.ConfigRevision)
-	require.Equal(t, before.ScheduleRevision+2, stored.ScheduleRevision)
-	require.Equal(t, "@every 1h", stored.DeclaredSchedule)
+	require.Equal(t, before.Revision+1, first.Revision)
+	require.Equal(t, before.Revision+2, last.Revision)
+	require.Equal(t, before.ConfigRevision+1, first.ConfigRevision)
+	require.Equal(t, before.ConfigRevision+2, last.ConfigRevision)
+	require.Equal(t, before.ScheduleRevision+2, last.ScheduleRevision)
+	require.Equal(t, "@every 1h", last.DeclaredSchedule)
+	require.Equal(t, last, r.get())
+}
+
+func TestRetryKeepsTheRequestID(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	before := r.add()
+
+	var (
+		attempts   []string
+		competitor string
+		interfered bool
+	)
+
+	r.fault.BeforeReplaceTaskIf = func(_ context.Context, state *horai.TaskState, _ horai.TaskFence) error {
+		attempts = append(attempts, state.RunRequestID)
+
+		if interfered {
+			return nil
+		}
+
+		interfered = true
+
+		// A competing request is accepted, executed and finished between the first read and the write.
+		accepted, err := r.plain.RequestRun(t.Context(), "task", before.ConfigRevision)
+		require.NoError(t, err)
+
+		competitor = accepted.RunRequestID
+		claim := horai.RequestedRunClaim{RequestID: competitor, StartedAt: epoch.Unix(), RunID: "run-1", LeaseUntil: epoch.Unix() + 600}
+		won, err := r.base.ClaimRequestedRun(t.Context(), "task", claim)
+		require.NoError(t, err)
+		require.True(t, won)
+
+		stored := r.get()
+		finished, err := r.base.FinishRun(t.Context(), "task", "run-1", horai.RunResult{
+			StartedAt: claim.StartedAt, EndedAt: claim.StartedAt + 1, NextRunAt: stored.NextRunAt,
+			Schedule: stored.Schedule, ScheduleRevision: stored.ScheduleRevision, Success: true,
+		})
+		require.NoError(t, err)
+		require.True(t, finished)
+
+		return nil
+	}
+
+	got, err := r.ctl.RequestRun(t.Context(), "task", 0)
+	require.NoError(t, err, "the retry re-read the record and found the competing request finished")
+	require.Len(t, attempts, 2)
+	require.NotEmpty(t, attempts[0])
+	require.Equal(t, attempts[0], attempts[1], "the ID is generated once per call")
+	require.Equal(t, attempts[0], got.RunRequestID)
+	require.NotEqual(t, competitor, got.RunRequestID)
+	require.Equal(t, competitor, got.LastRequestID)
 }
 
 func TestRetryExhaustion(t *testing.T) {

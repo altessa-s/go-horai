@@ -40,7 +40,8 @@ with it, even one guarded by `expected`.
 | `horai.ErrTaskNotFound` | No such task. |
 | `horai.ErrRevisionConflict` | The precondition is false. Retrying with the same `expected` cannot succeed. |
 | `horai.ErrInvalidTransition` | The task state refuses the operation. The error also matches the specific sentinel below. |
-| `schedule.ErrInvalid` | `SetSchedule` got a spec that does not parse or has no future activation. It is checked before any read. A stored schedule that cannot be used by `Resume`, `Enable` or `ResetSchedule` is reported the same way. |
+| `schedule.ErrInvalid` | `SetSchedule` got a spec that does not parse or has no future activation. It is checked before any read. |
+| `control.ErrStoredScheduleInvalid` | The schedule stored on the task (effective, for `Resume` and `Enable`; declared, for `ResetSchedule`) does not parse. A fault of the stored data, not of the argument; nothing is written. |
 | `horai.ErrConcurrentUpdate` | Other writes kept winning for `MaxUpdateAttempts` rounds. Nothing was decided about the precondition; a retry is safe. |
 
 A backend limit such as `sqldb.ErrValueTooLong` surfaces from the write unchanged.
@@ -58,12 +59,13 @@ Checks apply in the order listed, after the revision check. Every operation firs
 | `Enable` | completed; not disabled | As `Resume`. |
 | `SkipNextRun` | completed | `SkipNextRun` set. |
 | `SetSchedule` | completed; one-shot | Overrides the schedule, sets `NextRunAt` to the next activation, advances `ScheduleRevision`. Status unchanged. |
-| `ResetSchedule` | completed; one-shot | Restores the declared schedule when overridden; otherwise changes no schedule field. |
+| `ResetSchedule` | completed; one-shot | Restores the declared schedule when overridden, completing the task when it has no future activation; otherwise changes no schedule field. |
 | `RequestRun` | completed; disabled; a stored request or an unfinished run (`horai.ErrTaskAlreadyDispatched`) | Stores a request ID in `RunRequestID`. A paused task accepts it. |
 
 The specific sentinels are `ErrTaskUnmanaged`, `ErrTaskCompleted`, `ErrTaskDisabled`, `ErrTaskPaused`, `ErrTaskNotPaused`,
 `ErrTaskNotDisabled`, `ErrTaskOneShot` and `ErrTaskAlreadyDispatched`. Disabling a disabled task is accepted and counts as a
-configuration write; every other repeated transition is refused.
+configuration write; every other repeated status transition (`Pause`, `Resume`, `Enable`) is refused. `SkipNextRun`, `SetSchedule` with
+the text already effective and `ResetSchedule` on a task that is not overridden are accepted again and still advance `ConfigRevision`.
 
 Every accepted operation except `RequestRun` advances `ConfigRevision` by one, whether or not the stored values change. `RequestRun`
 leaves it alone, because a request to run is not configuration. `ConfigRevision` is never zero on read, so an etag derived from it is
@@ -71,8 +73,8 @@ never the "no check" value.
 
 ## Concurrency
 
-- Two configuration writes with the same positive `expected`: exactly one is refused with `ErrRevisionConflict`, whether or not the
-  changes carry equal values.
+- Two configuration writes with the same positive `expected`: when both pass their state rule on the record they read and neither
+  exhausts its retries, exactly one is refused with `ErrRevisionConflict`, whether or not the changes carry equal values.
 - Any other combination is decided by commit order: the call that commits second is evaluated against the record the first one wrote.
   A `RequestRun` committed before a configuration write with the same `expected` does not invalidate it, and a `Disable` then clears
   the request; a configuration write committed first makes `RequestRun` fail with `ErrRevisionConflict`.

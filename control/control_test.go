@@ -329,6 +329,20 @@ func TestRequestRunRefusals(t *testing.T) {
 	}
 }
 
+func TestRequestRunUsesTheStoredInFlightMarkers(t *testing.T) {
+	t.Parallel()
+
+	// A running status without an unfinished run or a stored request is a contradictory record. A request is
+	// refused only for the markers the run protocol stores: RunStartedAt and RunRequestID.
+	r := newRig(t)
+	r.add(func(s *horai.TaskState) { s.Status = horai.TaskStatusRunning })
+
+	got, err := r.ctl.RequestRun(t.Context(), "task", 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, got.RunRequestID)
+	require.Equal(t, horai.TaskStatusRunning, got.Status)
+}
+
 func TestRefusedRequestLeavesNothingBehind(t *testing.T) {
 	t.Parallel()
 
@@ -403,13 +417,34 @@ func TestSnapshotIsOwnAndFollowsFence(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before.Revision+2, got.Revision, "fence plus one of the retried write")
 	require.Equal(t, r.get(), got)
+}
 
-	// Another writer's change after the call does not alter the returned value.
-	snapshot := *got
+func TestSnapshotIsNotReadAgainAfterTheWrite(t *testing.T) {
+	t.Parallel()
 
-	_, err = r.plain.Resume(t.Context(), "task", 0)
+	r := newRig(t)
+	before := r.add()
+
+	// Another writer commits right after the controller's compare-and-swap succeeded.
+	var next *horai.TaskState
+
+	r.fault.AfterReplaceTaskIf = func(_ context.Context, _ *horai.TaskState, _ horai.TaskFence, replaced bool, _ error) {
+		if replaced && next == nil {
+			var err error
+
+			next, err = r.plain.Disable(t.Context(), "task", 0)
+			require.NoError(t, err)
+		}
+	}
+
+	got, err := r.ctl.Pause(t.Context(), "task", before.ConfigRevision)
 	require.NoError(t, err)
-	require.Equal(t, snapshot, *got)
+	require.NotNil(t, next)
+	require.Equal(t, horai.TaskStatusPaused, got.Status, "the snapshot is the call's own write")
+	require.Equal(t, before.Revision+1, got.Revision)
+	require.Equal(t, before.ConfigRevision+1, got.ConfigRevision)
+	require.Equal(t, horai.TaskStatusDisabled, r.get().Status)
+	require.Equal(t, got.Revision+1, next.Revision)
 }
 
 func TestConfigRevisionIsNeverZero(t *testing.T) {
@@ -487,8 +522,17 @@ func TestEffects(t *testing.T) {
 		before := r.add(withStatus(horai.TaskStatusPaused), func(s *horai.TaskState) { s.Schedule = "garbage" })
 
 		_, err := r.ctl.Resume(t.Context(), "task", 0)
-		require.ErrorIs(t, err, schedule.ErrInvalid)
+		require.ErrorIs(t, err, control.ErrStoredScheduleInvalid)
+		require.NotErrorIs(t, err, schedule.ErrInvalid, "a stored schedule is not the caller's argument")
+		require.NotErrorIs(t, err, horai.ErrInvalidTransition)
 		require.Equal(t, before, r.get())
+
+		enabled := newRig(t)
+		disabled := enabled.add(withStatus(horai.TaskStatusDisabled), func(s *horai.TaskState) { s.Schedule = "garbage" })
+
+		_, err = enabled.ctl.Enable(t.Context(), "task", 0)
+		require.ErrorIs(t, err, control.ErrStoredScheduleInvalid)
+		require.Equal(t, disabled, enabled.get())
 	})
 
 	t.Run("one-shot keeps a future run and clamps a past one", func(t *testing.T) {
@@ -641,18 +685,35 @@ func TestScheduleOverride(t *testing.T) {
 		require.Equal(t, now, got.UpdatedAt)
 	})
 
-	t.Run("reset reports a declared schedule it cannot use and writes nothing", func(t *testing.T) {
+	t.Run("reset reports a declared schedule that does not parse and writes nothing", func(t *testing.T) {
 		t.Parallel()
 
-		for _, declared := range []string{"", "garbage", noFutureSpec} {
+		for _, declared := range []string{"", "garbage"} {
 			r := newRig(t)
 			before := r.add(func(s *horai.TaskState) { s.ScheduleOverridden = true; s.DeclaredSchedule = declared })
 
 			_, err := r.ctl.ResetSchedule(t.Context(), "task", 0)
-			require.ErrorIs(t, err, schedule.ErrInvalid, declared)
+			require.ErrorIs(t, err, control.ErrStoredScheduleInvalid, declared)
+			require.NotErrorIs(t, err, schedule.ErrInvalid)
 			require.NotErrorIs(t, err, horai.ErrInvalidTransition)
 			require.Equal(t, before, r.get())
 		}
+	})
+
+	t.Run("reset to an exhausted declared schedule completes the task", func(t *testing.T) {
+		t.Parallel()
+
+		r := newRig(t)
+		before := r.add(func(s *horai.TaskState) { s.ScheduleOverridden = true; s.DeclaredSchedule = noFutureSpec })
+
+		got, err := r.ctl.ResetSchedule(t.Context(), "task", 0)
+		require.NoError(t, err)
+		require.Equal(t, horai.TaskStatusCompleted, got.Status)
+		require.Equal(t, noFutureSpec, got.Schedule)
+		require.False(t, got.ScheduleOverridden)
+		require.Zero(t, got.NextRunAt)
+		require.Equal(t, before.ScheduleRevision+1, got.ScheduleRevision)
+		require.Equal(t, r.get(), got)
 	})
 
 	t.Run("an invalid schedule writes nothing", func(t *testing.T) {
