@@ -40,3 +40,30 @@ func TestDomain(t *testing.T) {
 	require.NoError(t, (horai.RunClaim{StartedAt: 1, RunID: "run"}).Validate())
 	require.Equal(t, "task", (&horai.TaskHistory{TaskID: "task"}).QueryRecord()["taskId"])
 }
+
+func TestRequestedRunClaimValidation(t *testing.T) {
+	t.Parallel()
+
+	claim := horai.RequestedRunClaim{RequestID: "request", OneShot: true, RunAt: 10, StartedAt: 1, RunID: "run"}
+	require.NoError(t, claim.Validate())
+
+	for _, mutate := range []func(*horai.RequestedRunClaim){
+		func(c *horai.RequestedRunClaim) { c.RequestID = "" },
+		func(c *horai.RequestedRunClaim) { c.StartedAt = -1 },
+		func(c *horai.RequestedRunClaim) { c.RunID = "" },
+		func(c *horai.RequestedRunClaim) { c.LeaseUntil = -1 },
+	} {
+		invalid := claim
+		mutate(&invalid)
+		require.ErrorIs(t, invalid.Validate(), horai.ErrInvalidRunClaim)
+	}
+}
+
+func TestInstanceAliveThroughExpiry(t *testing.T) {
+	t.Parallel()
+
+	state := &horai.InstanceState{ExpiresAt: 10}
+	require.True(t, state.Alive(time.Unix(9, 0)))
+	require.True(t, state.Alive(time.Unix(10, 999_999_999)))
+	require.False(t, state.Alive(time.Unix(11, 0)))
+}

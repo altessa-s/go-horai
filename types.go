@@ -22,9 +22,8 @@ const (
 	// when its next run time arrives. This is the normal steady-state for
 	// periodic tasks.
 	TaskStatusActive TaskStatus = 1
-	// TaskStatusPaused indicates the task has been paused via
-	// the scheduler Pause method and will not execute until Resume
-	// is called.
+	// TaskStatusPaused stops scheduled dispatch until the task is resumed.
+	// A stored run request may still execute while the task is paused.
 	TaskStatusPaused TaskStatus = 2
 	// TaskStatusDisabled indicates the task has been disabled via
 	// the scheduler Disable method. Disabled tasks cannot be triggered manually
@@ -62,9 +61,8 @@ func (s TaskStatus) String() string {
 
 // TaskState represents the persistent state of a scheduled task as stored by a
 // [Store] backend. It embeds [TaskSummary] for the shared summary fields and
-// adds detail fields (LastRunID, Meta, timestamps) that are only relevant when
-// inspecting a single task. Fields with JSON tags are serialized by storage
-// implementations that use JSON encoding.
+// adds run ownership, configuration and outcome details. Fields with JSON tags
+// are serialized by storage implementations that use JSON encoding.
 type TaskState struct {
 	TaskSummary
 	LastRunID    string `json:"last_run_id,omitempty"`
@@ -93,8 +91,24 @@ type TaskState struct {
 	Meta      map[string]string `json:"meta,omitempty"`
 	CreatedAt int64             `json:"created_at"`
 	UpdatedAt int64             `json:"updated_at"`
+	// ConfigRevision advances on configuration writes. Execution leaves it unchanged.
+	ConfigRevision int64 `json:"config_revision,omitempty"`
+	// ScheduleRevision identifies the decision that set the effective schedule.
+	ScheduleRevision int64 `json:"schedule_revision,omitempty"`
+	// DeclaredSchedule is the schedule supplied by the most recent registration.
+	DeclaredSchedule string `json:"declared_schedule,omitempty"`
+	// ScheduleOverridden reports whether runtime management chose the effective schedule.
+	ScheduleOverridden bool `json:"schedule_overridden,omitempty"`
+	// LastError is the error text of the last finished run, empty on success.
+	LastError string `json:"last_error,omitempty"`
+	// RunRequestID identifies the accepted request until its run finishes or it is discarded.
+	RunRequestID string `json:"run_request_id,omitempty"`
+	// RunRequestedAt is the acceptance time in Unix seconds.
+	RunRequestedAt int64 `json:"run_requested_at,omitempty"`
+	// LastRequestID identifies the most recent request whose run finished.
+	LastRequestID string `json:"last_request_id,omitempty"`
 	// Revision is incremented atomically by the storage on every write
-	// (CreateTask, ClaimRun, RenewRun, FinishRun, ReplaceTaskIf).
+	// (CreateTask, ClaimRun, ClaimRequestedRun, RenewRun, FinishRun, ReplaceTaskIf).
 	// Values set by callers are ignored; it lets ReplaceTaskIf detect any
 	// concurrent change.
 	Revision int64 `json:"revision,omitempty"`
@@ -114,6 +128,10 @@ type TaskHistory struct {
 	EndedAt    int64  `json:"ended_at"`
 	DurationMs int64  `json:"duration_ms"`
 	Success    bool   `json:"success"`
+	// Trigger records why the run started.
+	Trigger task.RunTrigger `json:"trigger,omitempty"`
+	// RequestID identifies the stored request executed by this run, if any.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // TaskSummary provides a read-only summary view of a task, suitable for listing
@@ -203,4 +221,45 @@ type RunResult struct {
 	RunAt     int64
 	Schedule  string
 	Success   bool
+	// Error is stored as LastError by a control backend. It is empty on success.
+	Error string
+	// ScheduleRevision comes from the same snapshot as Schedule and the computation of NextRunAt.
+	ScheduleRevision int64
+}
+
+// MaxLastErrorLength bounds TaskState.LastError in characters. The scheduler truncates on a character boundary.
+const MaxLastErrorLength = 2048
+
+// RequestedRunClaim describes the run [RunRequestStore.ClaimRequestedRun] starts for a stored run request.
+type RequestedRunClaim struct {
+	RequestID  string // The request observed by the caller.
+	OneShot    bool   // The kind of task registered by the caller.
+	RunAt      int64  // The registered one-shot occurrence, or zero for periodic tasks.
+	StartedAt  int64
+	RunID      string
+	LeaseUntil int64
+}
+
+// Validate checks the run ownership fields and requires a nonempty RequestID.
+// The error wraps [ErrInvalidRunClaim].
+func (c RequestedRunClaim) Validate() error {
+	if c.RequestID == "" {
+		return fmt.Errorf("%w: empty RequestID", ErrInvalidRunClaim)
+	}
+
+	return (RunClaim{StartedAt: c.StartedAt, RunID: c.RunID, LeaseUntil: c.LeaseUntil}).Validate()
+}
+
+// InstanceState is the status a scheduler process publishes for other processes.
+// All timestamps are Unix seconds.
+type InstanceState struct {
+	ID                         string
+	StartedAt                  int64
+	HeartbeatAt                int64
+	ExpiresAt                  int64 // Last second for which the writer vouches for the record.
+	Running, Leader, Ready     bool
+	ExecutingTasks             int32 // Functions currently executing, including critical tasks.
+	AvailableSlots             int32 // -1 when no concurrency limit applies.
+	AvailableHighPrioritySlots int32 // -1 when there is no reserved high-priority pool.
+	RegisteredTasks            int32
 }

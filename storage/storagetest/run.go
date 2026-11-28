@@ -57,3 +57,36 @@ func Run(t *testing.T, newStore func(testing.TB) horai.Store) {
 
 	RunHistory(t, func(tb testing.TB) horai.HistoryStore { tb.Helper(); return newStore(tb) })
 }
+
+// ControlTestStore combines the baseline and control storage contracts.
+type ControlTestStore interface {
+	horai.Store
+	horai.ControlStore
+}
+
+// latestHistoryContract is the optional contract for stores that support batch history reads.
+var latestHistoryContract func(*testing.T, ControlTestStore)
+
+// RunControl runs the control storage contracts on fresh isolated stores.
+// Use [Run] as well to exercise the baseline contracts.
+func RunControl(t *testing.T, newStore func(testing.TB) ControlTestStore) {
+	t.Helper()
+
+	for _, c := range controlContracts {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			c.check(t, newStore(t))
+		})
+	}
+
+	if latestHistoryContract != nil {
+		t.Run("LatestHistory", func(t *testing.T) {
+			t.Parallel()
+
+			store := newStore(t)
+			if _, ok := store.(horai.LatestHistoryReader); ok {
+				latestHistoryContract(t, store)
+			}
+		})
+	}
+}

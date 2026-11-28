@@ -18,6 +18,19 @@ func TestContracts(t *testing.T) {
 	t.Parallel()
 	storagetest.Run(t, func(t testing.TB) horai.Store { t.Helper(); s, err := memory.New(); require.NoError(t, err); return s })
 }
+
+func TestControlContracts(t *testing.T) {
+	t.Parallel()
+
+	storagetest.RunControl(t, func(t testing.TB) storagetest.ControlTestStore {
+		t.Helper()
+
+		s, err := memory.New()
+		require.NoError(t, err)
+
+		return s
+	})
+}
 func TestHistoryContracts(t *testing.T) {
 	t.Parallel()
 	storagetest.RunHistory(t, func(t testing.TB) horai.HistoryStore {

@@ -18,17 +18,17 @@ import (
 	"github.com/altessa-s/go-horai/query"
 )
 
-// Store is an in-memory implementation of [horai.Store] that keeps task
-// state and execution history in plain Go maps protected by a [sync.RWMutex].
+// Store is an in-memory implementation of [horai.Store] and [horai.ControlStore].
+// Task state, execution history and instances are protected by a [sync.RWMutex].
 //
 // All methods are safe for concurrent use. Returned [horai.TaskState] and
-// [horai.TaskHistory] values are deep copies, so callers may modify them
-// without affecting the data held by Store.
+// [horai.TaskHistory] and [horai.InstanceState] values are independent copies.
 type Store struct {
-	mu      sync.RWMutex
-	tasks   map[string]*horai.TaskState
-	history map[string][]*horai.TaskHistory
-	maxHist int // Maximum history entries per task
+	mu        sync.RWMutex
+	tasks     map[string]*horai.TaskState
+	history   map[string][]*horai.TaskHistory
+	instances map[string]*horai.InstanceState
+	maxHist   int // Maximum history entries per task
 }
 
 // New creates an isolated in-memory store. A positive history limit is required.
@@ -38,7 +38,10 @@ func New(opts ...Option) (*Store, error) {
 		return nil, errors.New("history limit must be positive")
 	}
 
-	return &Store{tasks: make(map[string]*horai.TaskState), history: make(map[string][]*horai.TaskHistory), maxHist: o.maxHistoryPerTask}, nil
+	return &Store{
+		tasks: make(map[string]*horai.TaskState), history: make(map[string][]*horai.TaskHistory),
+		instances: make(map[string]*horai.InstanceState), maxHist: o.maxHistoryPerTask,
+	}, nil
 }
 
 // GetTask retrieves the current [horai.TaskState] for the given id.
@@ -105,7 +108,7 @@ func (m *Store) ClaimRun(_ context.Context, id string, claim horai.RunClaim) (bo
 	defer m.mu.Unlock()
 
 	state, ok := m.tasks[id]
-	if !ok || state.Status != horai.TaskStatusActive || state.RunStartedAt != 0 {
+	if !ok || state.Status != horai.TaskStatusActive || state.RunStartedAt != 0 || state.RunRequestID != "" {
 		return false, nil
 	}
 
@@ -114,12 +117,7 @@ func (m *Store) ClaimRun(_ context.Context, id string, claim horai.RunClaim) (bo
 	}
 
 	state.Status = horai.TaskStatusRunning
-	state.RunStartedAt = claim.StartedAt
-	state.LastRunID = claim.RunID
-	state.RunLeaseUntil = claim.LeaseUntil
-	state.RunLeaseID = claim.RunID
-	state.UpdatedAt = claim.StartedAt
-	state.Revision++
+	startRun(state, claim.StartedAt, claim.RunID, claim.LeaseUntil)
 
 	return true, nil
 }
@@ -139,30 +137,9 @@ func (m *Store) DeleteTask(_ context.Context, id string) error {
 
 // Tasks returns an [iter.Seq2] iterator that yields every stored
 // [horai.TaskState] sorted lexicographically by ID. Each yielded value is
-// a deep copy. The read lock is held for the entire iteration, so callers
-// should consume the sequence promptly to avoid blocking writers.
+// a deep copy captured before yielding any values.
 func (m *Store) Tasks(_ context.Context) iter.Seq2[*horai.TaskState, error] {
-	return func(yield func(*horai.TaskState, error) bool) {
-		m.mu.RLock()
-
-		// Collect and sort for consistent ordering
-		states := make([]*horai.TaskState, 0, len(m.tasks))
-		for _, state := range m.tasks {
-			states = append(states, cloneTaskState(state))
-		}
-
-		slices.SortFunc(states, func(a, b *horai.TaskState) int {
-			return cmp.Compare(a.ID, b.ID)
-		})
-
-		m.mu.RUnlock()
-
-		for _, state := range states {
-			if !yield(state, nil) {
-				return
-			}
-		}
-	}
+	return m.taskSnapshot(func(*horai.TaskState) bool { return true })
 }
 
 // DueTasks returns an [iter.Seq2] iterator that yields the [horai.TaskState]
@@ -172,23 +149,27 @@ func (m *Store) Tasks(_ context.Context) iter.Seq2[*horai.TaskState, error] {
 // [Store.Tasks] the caller never sees, or pays to clone, the tasks it would
 // immediately discard.
 func (m *Store) DueTasks(_ context.Context, now int64) iter.Seq2[*horai.TaskState, error] {
+	return m.taskSnapshot(func(state *horai.TaskState) bool {
+		return state.Status == horai.TaskStatusActive && state.NextRunAt <= now
+	})
+}
+
+func (m *Store) taskSnapshot(match func(*horai.TaskState) bool) iter.Seq2[*horai.TaskState, error] {
 	return func(yield func(*horai.TaskState, error) bool) {
 		m.mu.RLock()
 
-		states := make([]*horai.TaskState, 0, len(m.tasks))
-		for _, state := range m.tasks {
-			if state.Status != horai.TaskStatusActive || state.NextRunAt > now {
-				continue
-			}
+		var states []*horai.TaskState
 
-			states = append(states, cloneTaskState(state))
+		for _, state := range m.tasks {
+			if match(state) {
+				states = append(states, cloneTaskState(state))
+			}
 		}
 
+		m.mu.RUnlock()
 		slices.SortFunc(states, func(a, b *horai.TaskState) int {
 			return cmp.Compare(a.ID, b.ID)
 		})
-
-		m.mu.RUnlock()
 
 		for _, state := range states {
 			if !yield(state, nil) {
@@ -271,9 +252,11 @@ func (m *Store) CleanupHistory(_ context.Context, cutoff int64) error {
 	return nil
 }
 
-// cloneTaskState creates a deep copy of a TaskState.
+// cloneTaskState creates a deep copy with a normalized configuration revision.
 func cloneTaskState(state *horai.TaskState) *horai.TaskState {
 	clone := *state
+	clone.ConfigRevision = max(state.ConfigRevision, 1)
+
 	if state.Meta != nil {
 		clone.Meta = maps.Clone(state.Meta)
 	}
@@ -438,6 +421,7 @@ func historyCursorStart(sorted []*horai.TaskHistory, pg horai.HistoryPage) (star
 
 // Compile-time interface check
 var _ horai.Store = (*Store)(nil)
+var _ horai.ControlStore = (*Store)(nil)
 
 // ownsUnfinishedRun reports whether runID owns the unfinished run of state,
 // the ownership predicate of [horai.Store.RenewRun] and
@@ -459,15 +443,17 @@ func (m *Store) FinishRun(_ context.Context, id, runID string, result horai.RunR
 	// A one-shot task still registered for the occurrence this run executed is
 	// terminal, even if it was paused, disabled or resumed while it ran.
 	executed := state.OneShot && state.RunAt == result.RunAt
+	sameSchedule := !state.OneShot && state.Schedule == result.Schedule && state.ScheduleRevision == result.ScheduleRevision
+
 	switch {
-	case executed || (!state.OneShot && state.Schedule == result.Schedule && result.NextRunAt == 0):
+	case executed || (sameSchedule && result.NextRunAt == 0):
 		state.Status = horai.TaskStatusCompleted
 		state.NextRunAt = 0
 	case state.Status == horai.TaskStatusRunning:
 		state.Status = horai.TaskStatusActive
 	}
 
-	if !state.OneShot && state.Schedule == result.Schedule {
+	if sameSchedule {
 		state.NextRunAt = result.NextRunAt
 	}
 
@@ -475,6 +461,13 @@ func (m *Store) FinishRun(_ context.Context, id, runID string, result horai.RunR
 	state.RunStartedAt = 0
 	state.RunLeaseUntil = 0
 	state.RunLeaseID = ""
+	state.LastError = result.Error
+
+	if state.RunRequestID != "" {
+		state.LastRequestID = state.RunRequestID
+		state.RunRequestID = ""
+		state.RunRequestedAt = 0
+	}
 
 	state.UpdatedAt = result.EndedAt
 	if result.Success {
@@ -508,26 +501,7 @@ func (m *Store) RenewRun(_ context.Context, id, runID string, leaseUntil int64) 
 
 // UnfinishedRuns snapshots all unfinished runs regardless of task status.
 func (m *Store) UnfinishedRuns(_ context.Context) iter.Seq2[*horai.TaskState, error] {
-	return func(yield func(*horai.TaskState, error) bool) {
-		m.mu.RLock()
-
-		var states []*horai.TaskState
-
-		for _, s := range m.tasks {
-			if s.RunStartedAt != 0 {
-				states = append(states, cloneTaskState(s))
-			}
-		}
-
-		m.mu.RUnlock()
-		slices.SortFunc(states, func(a, b *horai.TaskState) int { return cmp.Compare(a.ID, b.ID) })
-
-		for _, s := range states {
-			if !yield(s, nil) {
-				return
-			}
-		}
-	}
+	return m.taskSnapshot(func(state *horai.TaskState) bool { return state.RunStartedAt != 0 })
 }
 
 // DeleteHistory removes all history for one task.
