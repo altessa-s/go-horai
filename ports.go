@@ -67,6 +67,53 @@ type Store interface {
 	HistoryStore
 }
 
+// RunRequestStore finds and claims stored run requests.
+type RunRequestStore interface {
+	// RequestedRuns returns tasks with a nonempty RunRequestID and no unfinished run,
+	// ordered by ID regardless of status.
+	RequestedRuns(context.Context) iter.Seq2[*TaskState, error]
+	// ClaimRequestedRun validates the claim and atomically checks the request ID, task kind and occurrence.
+	// Only active or paused tasks without an unfinished run qualify. An active task becomes running,
+	// a paused task stays paused, and the request remains stored until finish.
+	ClaimRequestedRun(context.Context, string, RequestedRunClaim) (bool, error)
+}
+
+// InstanceStore persists scheduler instance status. Reads return independent copies.
+type InstanceStore interface {
+	// ClaimInstance stores state atomically if its ID is absent or its stored expiry is strictly before now.
+	// It returns false and leaves the existing record unchanged while that record is live.
+	ClaimInstance(ctx context.Context, state *InstanceState, now int64) (bool, error)
+	// PutInstance upserts the record of an instance that claimed its ID.
+	PutInstance(context.Context, *InstanceState) error
+	// Instances returns all stored records ordered by ID, including expired records.
+	Instances(context.Context) iter.Seq2[*InstanceState, error]
+	// DeleteInstance deletes the record for an ID, if present.
+	DeleteInstance(context.Context, string) error
+	// DeleteExpiredInstances deletes records whose expiry is strictly before the cutoff.
+	DeleteExpiredInstances(context.Context, int64) error
+}
+
+// ControlStore is the optional storage port for runtime configuration, stored run requests and instance status.
+//
+// A control backend persists the control fields of [TaskState] and [TaskHistory] and normalizes
+// ConfigRevision to at least one on reads, creates and replacements. Scheduled claims refuse tasks
+// with a nonempty RunRequestID. Finish stores the last error, copies a nonempty RunRequestID to
+// LastRequestID and clears RunRequestID and RunRequestedAt. It advances or exhausts a periodic
+// schedule only when both the schedule text and revision still match. Claims, renewals and finishes
+// leave both configuration revisions intact.
+type ControlStore interface {
+	TaskStore
+	RunRequestStore
+	InstanceStore
+}
+
+// LatestHistoryReader optionally reads the latest entry for each task in one call.
+// Latest means greatest StartedAt, with greatest ID breaking ties. Tasks without entries
+// are absent from the result. More than [MaxStorePageLimit] IDs returns [ErrInvalidArgument].
+type LatestHistoryReader interface {
+	LatestHistory(ctx context.Context, taskIDs []string) (map[string]*TaskHistory, error)
+}
+
 // TaskCursor identifies the last task returned.
 type TaskCursor struct{ AfterID string }
 

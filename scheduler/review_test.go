@@ -239,7 +239,7 @@ func TestTriggerConcurrencyCallbackCanStop(t *testing.T) {
 			s               *scheduler.Scheduler
 		)
 
-		s = engine(t, store(t), scheduler.WithTickInterval(time.Hour),
+		s = engine(t, struct{ horai.Store }{store(t)}, scheduler.WithTickInterval(time.Hour),
 			scheduler.WithConcurrencyLimit(func() int {
 				if stopOnAdmission {
 					require.NoError(t, s.Stop(t.Context()))

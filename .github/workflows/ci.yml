@@ -126,6 +126,11 @@ jobs:
       - name: Run integration tests
         run: make test-integration
 
+      - name: Run Docker-backed integration tests
+        env:
+          GOFLAGS: -parallel=1
+        run: make test-integration-docker
+
   cross-compile:
     name: Cross-compile (${{ matrix.goos }})
     runs-on: ubuntu-latest

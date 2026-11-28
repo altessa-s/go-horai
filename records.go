@@ -4,7 +4,16 @@
 
 package horai
 
-import "github.com/altessa-s/go-horai/query"
+import (
+	"time"
+
+	"github.com/altessa-s/go-horai/query"
+)
+
+// Alive reports whether the record is still valid at now, including its expiry second.
+func (s *InstanceState) Alive(now time.Time) bool {
+	return now.Unix() <= s.ExpiresAt
+}
 
 // QueryRecord converts a task state to a map for filter evaluation. Field names use
 // camelCase names defined by the query field allowlists.

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/altessa-s/go-horai/internal/transition"
 	"github.com/altessa-s/go-horai/schedule"
 
 	coreerrs "github.com/altessa-s/go-atlas-core/errors"
@@ -82,11 +83,14 @@ func (s *Scheduler) Register(ctx context.Context, cfg schedtask.Config) error {
 	}
 
 	now := s.opts.clock.Now()
-	if !isOneShot && sched.Next(now).IsZero() {
-		return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+
+	var activation time.Time
+
+	if !isOneShot {
+		activation = sched.Next(now)
 	}
 
-	nextRun := firstRun(cfg, sched, now)
+	nextRun := firstRun(cfg, activation, now)
 
 	nowUnix := now.Unix()
 
@@ -97,23 +101,26 @@ func (s *Scheduler) Register(ctx context.Context, cfg schedtask.Config) error {
 
 	// Create or update storage state
 	state := &horai.TaskState{
-		ID:             cfg.ID,
-		Description:    cfg.Description,
-		Status:         horai.TaskStatusActive,
-		Priority:       cfg.Priority,
-		Schedule:       cfg.Schedule,
-		NextRunAt:      nextRun.Unix(),
-		DisableHistory: cfg.DisableHistory,
-		Unmanaged:      cfg.Unmanaged,
-		OneShot:        isOneShot,
-		Failures:       0,
-		RunAt:          runAt,
-		Meta:           cfg.Meta,
-		CreatedAt:      nowUnix,
-		UpdatedAt:      nowUnix,
+		ID:               cfg.ID,
+		Description:      cfg.Description,
+		Status:           horai.TaskStatusActive,
+		Priority:         cfg.Priority,
+		Schedule:         cfg.Schedule,
+		DeclaredSchedule: cfg.Schedule,
+		NextRunAt:        nextRun.Unix(),
+		DisableHistory:   cfg.DisableHistory,
+		Unmanaged:        cfg.Unmanaged,
+		OneShot:          isOneShot,
+		Failures:         0,
+		RunAt:            runAt,
+		Meta:             cfg.Meta,
+		CreatedAt:        nowUnix,
+		UpdatedAt:        nowUnix,
 	}
 
-	if err := s.saveRegistered(ctx, state, cfg, nextRun, now, runAt); err != nil {
+	transition.RegisterRevisions(state, nil)
+
+	if err := s.saveRegistered(ctx, state, cfg, now, activation); err != nil {
 		return err
 	}
 
@@ -179,7 +186,7 @@ func validateTaskConfig(cfg schedtask.Config) error {
 // firstRun returns the first run of a registered task: a one-shot task's
 // RunAt, or now when it has passed; a periodic task's next scheduled time
 // after now, or now with RunOnStart.
-func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time.Time {
+func firstRun(cfg schedtask.Config, activation, now time.Time) time.Time {
 	if !cfg.RunAt.IsZero() {
 		if cfg.RunAt.Before(now) {
 			return now
@@ -192,7 +199,7 @@ func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time
 		return now
 	}
 
-	return sched.Next(now)
+	return activation
 }
 
 // saveRegistered stores base, the state registered for cfg: it creates the
@@ -201,7 +208,7 @@ func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time
 // never overwritten. It retries a lost write up to [MaxUpdateAttempts] times
 // and then returns [horai.ErrConcurrentUpdate].
 func (s *Scheduler) saveRegistered(
-	ctx context.Context, base *horai.TaskState, cfg schedtask.Config, nextRun, now time.Time, runAt int64,
+	ctx context.Context, base *horai.TaskState, cfg schedtask.Config, now, activation time.Time,
 ) error {
 	for range MaxUpdateAttempts {
 		existing, err := s.storage.GetTask(ctx, cfg.ID)
@@ -210,7 +217,12 @@ func (s *Scheduler) saveRegistered(
 		}
 
 		var saved bool
+
 		if existing == nil {
+			if !base.OneShot && activation.IsZero() {
+				return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+			}
+
 			// Insert-if-absent: another instance may create (and claim) the
 			// task between the read above and this write. Losing that race
 			// falls through to the fenced merge on the next iteration.
@@ -220,7 +232,11 @@ func (s *Scheduler) saveRegistered(
 		} else {
 			// Description is always updated from config (allows changing
 			// description without recreating task)
-			state := s.mergeRegistered(base, existing, cfg, nextRun, now, runAt)
+			state := s.mergeRegistered(base, existing, cfg, now)
+			if !state.OneShot && (existing.OneShot || state.Schedule != existing.Schedule) && activation.IsZero() {
+				return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+			}
+
 			if saved, err = s.storage.ReplaceTaskIf(ctx, state, horai.FenceOf(existing)); err != nil {
 				return coreerrs.WrapOperation(err, "save task state")
 			}
@@ -243,53 +259,48 @@ func (s *Scheduler) saveRegistered(
 // kept, the next run follows a changed schedule or RunOnStart, and the status
 // is kept or reset as [Scheduler.Register] documents.
 func (s *Scheduler) mergeRegistered(
-	base, existing *horai.TaskState, cfg schedtask.Config, nextRun, now time.Time, runAt int64,
+	base, existing *horai.TaskState, cfg schedtask.Config, now time.Time,
 ) *horai.TaskState {
-	isOneShot := !cfg.RunAt.IsZero()
-	nowUnix := now.Unix()
-	state := new(*base)
-	// Preserve certain fields from existing state
-	state.CreatedAt = existing.CreatedAt
-	state.LastRunAt = existing.LastRunAt
-	state.LastRunID = existing.LastRunID
-	state.RunStartedAt = existing.RunStartedAt   // keeps an in-flight run finishable
-	state.RunLeaseUntil = existing.RunLeaseUntil // keeps an in-flight run's lease
-	state.RunLeaseID = existing.RunLeaseID
+	state := new(*existing)
+	state.Description = base.Description
+	state.Priority = base.Priority
+	state.Schedule = base.Schedule
+	state.DeclaredSchedule = base.DeclaredSchedule
+	state.ScheduleOverridden = !base.OneShot && existing.ScheduleOverridden
+	state.NextRunAt = base.NextRunAt
+	state.DisableHistory = base.DisableHistory
+	state.Unmanaged = base.Unmanaged
+	state.OneShot = base.OneShot
+	state.RunAt = base.RunAt
+	state.Meta = base.Meta
+	state.UpdatedAt = base.UpdatedAt
 
-	state.Failures = existing.Failures
-	if isOneShot {
-		// One-shot: always use computed nextRun
-		state.NextRunAt = nextRun.Unix()
-	} else {
-		// Update next run time if schedule changed
-		if existing.Schedule != cfg.Schedule {
-			state.NextRunAt = nextRun.Unix()
-		} else {
-			state.NextRunAt = existing.NextRunAt
-			if cfg.RunOnStart && !startedWithin(existing, now, s.opts.runOnStartGrace) {
-				// The stored schedule would otherwise keep RunOnStart
-				// from ever applying to a task that already exists.
-				state.NextRunAt = min(state.NextRunAt, nowUnix)
-			}
+	if state.ScheduleOverridden {
+		state.Schedule = existing.Schedule
+	}
+
+	if !state.OneShot && state.Schedule == existing.Schedule {
+		state.NextRunAt = existing.NextRunAt
+		if cfg.RunOnStart && !startedWithin(existing, now, s.opts.runOnStartGrace) {
+			state.NextRunAt = min(state.NextRunAt, now.Unix())
 		}
 	}
 
 	switch {
-	case existing.Status == horai.TaskStatusCompleted && !isOneShot && !existing.OneShot && existing.Schedule == cfg.Schedule:
+	case existing.Status == horai.TaskStatusCompleted && !state.OneShot && !existing.OneShot && existing.Schedule == state.Schedule:
 		// Exhaustion is terminal for an unchanged periodic schedule.
 		state.Status = horai.TaskStatusCompleted
 		state.NextRunAt = existing.NextRunAt
-	case existing.Status == horai.TaskStatusCompleted && isOneShot && existing.OneShot && completedFor(existing, runAt):
+	case existing.Status == horai.TaskStatusCompleted && state.OneShot && existing.OneShot && completedFor(existing, state.RunAt):
 		// Same occurrence as the one already executed: stay completed.
 		state.Status = horai.TaskStatusCompleted
 		state.NextRunAt = existing.NextRunAt
 	case existing.Status == horai.TaskStatusCompleted:
 		// A new occurrence (or a changed kind of task) runs again.
 		state.Status = horai.TaskStatusActive
-	case existing.Status != horai.TaskStatusActive:
-		// Preserve status if not active
-		state.Status = existing.Status
 	}
+
+	transition.RegisterRevisions(state, existing)
 
 	return state
 }
