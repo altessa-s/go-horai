@@ -190,6 +190,13 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 			dispatched++
 		}
 
+		// Control-enabled ticks admit work in priority order without leaving
+		// waiters that could take slots before the next request scan.
+		if _, static := s.slots.(*staticSlots); static && s.control == nil {
+			s.wg.Go(func() { defer pt.task.release(); s.runTaskWithSemaphore(pt) })
+			continue
+		}
+
 		release, ok := s.slots.acquire(s.stopCtx, pt.task.config.Priority, false)
 		if !ok {
 			pt.task.release()
@@ -200,7 +207,7 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 	}
 }
 
-// runTaskWithSemaphore waits for admission for a local Trigger.
+// runTaskWithSemaphore waits for admission before executing a pending task.
 func (s *Scheduler) runTaskWithSemaphore(pt pendingTask) {
 	release, ok := s.slots.acquire(s.stopCtx, pt.task.config.Priority, true)
 	if !ok {

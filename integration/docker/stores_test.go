@@ -201,7 +201,6 @@ func TestSQL(t *testing.T) {
 
 			if dialect == sqldb.Postgres {
 				t.Run("control_isolation", func(t *testing.T) { postgresControlIsolation(t, dsn) })
-				t.Run("finish_run_diagnostic", func(t *testing.T) { postgresFinishRunDiagnostic(t, factory(t)) })
 				t.Run("legacy_instances_table_name", func(t *testing.T) { postgresLegacyInstancesTableName(t, db, dsn) })
 			}
 

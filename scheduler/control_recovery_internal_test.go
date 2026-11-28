@@ -174,7 +174,7 @@ func TestControlStaticSlotAdmitsManualFirst(t *testing.T) {
 			}))
 		}
 
-		require.NoError(t, s.Trigger(t.Context(), "manual"))
+		requestControlRun(t, store, "manual")
 		s.tick()
 		synctest.Wait()
 		require.Len(t, entered, 1)

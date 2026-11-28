@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
 	"sync"
 	"testing"
 
@@ -23,6 +24,7 @@ var controlContracts = []struct {
 	check func(*testing.T, ControlTestStore)
 }{
 	{"ControlFields", controlFields},
+	{"LastErrorNormalization", lastErrorNormalization},
 	{"ConfigRevision", configRevision},
 	{"RequestedRuns", requestedRuns},
 	{"RequestedClaimFences", requestedClaimFences},
@@ -368,6 +370,30 @@ func requireFinishControlRun(t *testing.T, store ControlTestStore, id, runID str
 	finished, err := store.FinishRun(t.Context(), id, runID, result)
 	require.NoError(t, err)
 	require.True(t, finished)
+}
+
+func lastErrorNormalization(t *testing.T, store ControlTestStore) {
+	prefix := strings.Repeat("🌱", horai.MaxLastErrorLength-4)
+	raw := prefix + "\x00\xff\xfeé🌱"
+	want := prefix + "���é"
+	state := controlTask("last-error")
+	state.LastError = raw
+	saved := createControlTask(t, store, state)
+	require.Equal(t, want, saved.LastError)
+
+	fence := horai.FenceOf(saved)
+	saved.LastError = "a" + raw
+	require.True(t, replaceControlTask(t, store, saved, fence))
+	require.Equal(t, "a"+prefix+"���", readControlTask(t, store, state.ID).LastError)
+
+	claim := horai.RequestedRunClaim{RequestID: state.RunRequestID, RunID: "run", StartedAt: 100, LeaseUntil: 120}
+	claimed, err := store.ClaimRequestedRun(t.Context(), state.ID, claim)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	requireFinishControlRun(t, store, state.ID, claim.RunID, horai.RunResult{
+		StartedAt: claim.StartedAt, EndedAt: 110, Error: raw,
+	})
+	require.Equal(t, want, readControlTask(t, store, state.ID).LastError)
 }
 
 func requestedOneShot(t *testing.T, store ControlTestStore) {

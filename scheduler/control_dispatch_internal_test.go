@@ -415,61 +415,123 @@ func testControlRequestPriority(t *testing.T, kind string, twoWorkers bool) {
 	}
 }
 
-func TestControlTriggerLosesToFinishedRequest(t *testing.T) {
+func TestControlTriggerRejectsVisibleRequest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		runs := make(chan task.Run, 1)
+		s := controlEngine(t, store)
+		require.NoError(t, s.Register(t.Context(), task.Config{
+			ID: controlTaskID, Schedule: "@hourly", Func: observeRun(runs, nil),
+		}))
+		require.NoError(t, s.Start(t.Context()))
+		requestControlRun(t, store, controlTaskID)
+		before := controlState(t, store, controlTaskID)
+
+		require.ErrorIs(t, s.Trigger(t.Context(), controlTaskID), horai.ErrTaskAlreadyDispatched)
+		synctest.Wait()
+		require.Empty(t, runs)
+		require.Equal(t, before, controlState(t, store, controlTaskID))
+	})
+}
+
+func TestControlTriggerAndStoredRequestRunSeparately(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		store := controlMemory(t)
 		clock := horaitest.NewClock(time.Now().Truncate(time.Hour).Add(5 * time.Minute))
-		runs := make(chan task.Run, 2)
+		localRuns, requestedRuns := make(chan task.Run, 1), make(chan task.Run, 1)
+
 		entered, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+
 		fault := &horaitest.FaultControlStore{
 			ControlTestStore: store,
-			BeforeReplaceTaskIf: func(_ context.Context, state *horai.TaskState, _ horai.TaskFence) error {
-				if state.RunRequestID != "" {
-					close(entered)
-					<-release
-				}
+			BeforeClaimRun: func(context.Context, string, horai.RunClaim) error {
+				close(entered)
+				<-release
 
 				return nil
 			},
 		}
-		cfg := task.Config{ID: controlTaskID, Schedule: "@hourly", Func: observeRun(runs, nil)}
-
 		first, second := controlEngine(t, fault, WithClock(clock)), controlEngine(t, store, WithClock(clock))
-		for _, worker := range []*Scheduler{first, second} {
-			require.NoError(t, worker.Register(t.Context(), cfg))
-			require.NoError(t, worker.Start(t.Context()))
-		}
+		cfg := task.Config{ID: controlTaskID, Schedule: "@hourly", Func: observeRun(localRuns, nil)}
+		require.NoError(t, first.Register(t.Context(), cfg))
+		cfg.Func = observeRun(requestedRuns, nil)
+		require.NoError(t, second.Register(t.Context(), cfg))
+		require.NoError(t, first.Start(t.Context()))
+		require.NoError(t, second.Start(t.Context()))
 
 		before := controlState(t, store, cfg.ID)
-
-		result := make(chan error, 1)
-		go func() { result <- first.Trigger(t.Context(), cfg.ID) }()
-
+		require.NoError(t, first.Trigger(t.Context(), cfg.ID))
 		synctest.Wait()
 
 		select {
 		case <-entered:
 		default:
-			t.Fatal("Trigger did not attempt to store a request")
+			t.Fatal("local claim did not start")
 		}
+
+		require.Equal(t, before, controlState(t, store, cfg.ID))
 
 		requestControlRun(t, store, cfg.ID)
 		second.tick()
 		synctest.Wait()
+		require.Len(t, requestedRuns, 1)
+		requested := <-requestedRuns
+		require.Equal(t, task.RunTriggerManual, requested.Trigger)
+		require.Equal(t, "request", requested.RequestID)
 
-		finished := controlState(t, store, cfg.ID)
-		require.Equal(t, "request", finished.LastRequestID)
-		require.Equal(t, before.NextRunAt, finished.NextRunAt)
-		close(release)
-		require.ErrorIs(t, <-result, horai.ErrTaskAlreadyDispatched)
+		release <- struct{}{}
 
-		first.tick()
-		second.tick()
+		synctest.Wait()
+		require.Len(t, localRuns, 1)
+		local := <-localRuns
+		require.Equal(t, task.RunTriggerManual, local.Trigger)
+		require.Empty(t, local.RequestID)
+		state := controlState(t, store, cfg.ID)
+		require.Equal(t, requested.RequestID, state.LastRequestID)
+		require.Equal(t, before.NextRunAt, state.NextRunAt)
+		require.Len(t, controlHistory(t, store, cfg.ID), 2)
+	})
+}
+
+func TestScheduledStaticSlotsWaitWithoutControlStore(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Expose only the baseline store port.
+		store := struct{ horai.Store }{Store: controlMemory(t)}
+		s := controlEngine(t, store, WithMaxConcurrentTasks(1))
+		runs := make(chan string, 2)
+
+		release := make(chan struct{})
+		defer close(release)
+
+		for _, id := range []string{"first", "second"} {
+			require.NoError(t, s.Register(t.Context(), task.Config{
+				ID: id, Schedule: "@hourly", RunOnStart: true, Priority: task.PriorityNormal,
+				Func: func(context.Context) error {
+					runs <- id
+
+					<-release
+
+					return nil
+				},
+			}))
+		}
+
+		require.NoError(t, s.Start(t.Context()))
+
+		s.tick()
 		synctest.Wait()
 		require.Len(t, runs, 1)
-		require.Equal(t, finished.LastRequestID, (<-runs).RequestID)
-		require.Len(t, controlHistory(t, store, cfg.ID), 1)
+		first := <-runs
+
+		release <- struct{}{}
+
+		synctest.Wait()
+		require.Len(t, runs, 1)
+		require.NotEqual(t, first, <-runs)
 	})
 }
 
@@ -547,7 +609,6 @@ func TestControlRunOutcomes(t *testing.T) {
 				require.NoError(t, s.Pause(t.Context(), controlTaskID))
 				require.ErrorIs(t, s.Trigger(t.Context(), controlTaskID), horai.ErrTaskPaused)
 				requestControlRun(t, store, controlTaskID)
-				require.ErrorIs(t, s.Trigger(t.Context(), controlTaskID), horai.ErrTaskAlreadyDispatched)
 
 				s.tick()
 				synctest.Wait()

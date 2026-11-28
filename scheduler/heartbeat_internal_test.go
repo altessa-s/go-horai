@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/altessa-s/go-horai"
+	"github.com/altessa-s/go-horai/control"
 	"github.com/altessa-s/go-horai/horaitest"
 	"github.com/altessa-s/go-horai/storage/storagetest"
 	"github.com/altessa-s/go-horai/task"
@@ -216,7 +217,7 @@ func TestControlHeartbeatDrainsAfterEarlyStop(t *testing.T) {
 			Func: func(context.Context) error { close(invoked); <-releaseRun; return nil },
 		}))
 		require.NoError(t, s.Start(t.Context()))
-		require.NoError(t, s.Trigger(t.Context(), controlTaskID))
+		requestControlRun(t, store, controlTaskID)
 		requestID := controlState(t, store, controlTaskID).RunRequestID
 		require.NotEmpty(t, requestID)
 		s.tick()
@@ -320,6 +321,29 @@ func TestControlConcurrencyCallbackCanStop(t *testing.T) {
 
 		s.Status()
 		require.Empty(t, controlInstances(t, store))
+	})
+}
+
+func TestControlHeartbeatReportsFollowerReadiness(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		controller, err := control.New(store)
+		require.NoError(t, err)
+		s := controlEngine(t, store, WithLeaderElector(&controlLeader{}),
+			WithReadiness(func() bool { return true }), WithTickInterval(time.Second), WithHeartbeatInterval(time.Second))
+		require.NoError(t, s.Start(t.Context()))
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		instances, err := controller.Instances(t.Context())
+		require.NoError(t, err)
+		require.Len(t, instances, 1)
+		require.True(t, instances[0].Alive(time.Now()))
+		require.True(t, instances[0].Running)
+		require.False(t, instances[0].Leader)
+		require.True(t, instances[0].Ready)
 	})
 }
 

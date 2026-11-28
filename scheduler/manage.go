@@ -6,8 +6,6 @@ package scheduler
 
 import (
 	"context"
-	"crypto/rand"
-	"fmt"
 	"iter"
 	"time"
 
@@ -205,19 +203,18 @@ func (s *Scheduler) History(ctx context.Context, id string) iter.Seq2[*horai.Tas
 	return s.history.History(ctx, id)
 }
 
-// Trigger manually triggers immediate execution of a task in a background
-// goroutine when the store lacks [horai.ControlStore]. Dynamic admission then
-// returns [horai.ErrConcurrencyLimit] immediately when capacity is unavailable.
-// With a control store, Trigger records a run request for an eligible tick to
-// claim. The tick applies leadership, readiness and priority-based slot admission.
+// Trigger dispatches a manual run on this scheduler in a background goroutine.
+// The run has an empty RequestID. Dynamic admission returns
+// [horai.ErrConcurrencyLimit] immediately when capacity is unavailable.
+// A stored request accepted concurrently is a separate request. If it runs
+// while Trigger is attempting its asynchronous claim, both runs can execute.
 //
 // Returns [horai.ErrTaskNotRegistered] if the task ID is not in the in-memory map,
 // [horai.ErrTaskNotFound] if the task state does not exist in [horai.Store],
 // [horai.ErrTaskCompleted] if the task is a completed task,
 // [horai.ErrTaskDisabled] or [horai.ErrTaskPaused] if the task has that status,
-// or [horai.ErrTaskAlreadyDispatched] if the task already has a local dispatch,
-// a stored request or an unfinished run. Control-store state refusals also
-// match [horai.ErrInvalidTransition], including [horai.ErrTaskUnmanaged].
+// or [horai.ErrTaskAlreadyDispatched] if the task already has a local dispatch
+// or the task state read by Trigger contains a stored request.
 func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 	if !s.isRunning.Load() {
 		return horai.ErrNotReady
@@ -238,10 +235,6 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 	opCtx, cancel := s.storageCtx(ctx)
 	defer cancel()
 
-	if s.control != nil {
-		return s.triggerRequest(opCtx, id, task)
-	}
-
 	state, err := s.storage.GetTask(opCtx, id)
 	if err != nil {
 		return err
@@ -261,6 +254,10 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 
 	if state.Status == horai.TaskStatusPaused {
 		return horai.ErrTaskPaused
+	}
+
+	if state.RunRequestID != "" {
+		return horai.ErrTaskAlreadyDispatched
 	}
 
 	// Execute in background. A manual trigger takes the same single dispatch
@@ -310,46 +307,6 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 	})
 
 	return nil
-}
-
-func (s *Scheduler) triggerRequest(ctx context.Context, id string, task *registeredTask) error {
-	requestID := rand.Text()
-
-	var lastRequestID *string
-
-	return s.updateTask(ctx, id, func(state *horai.TaskState) error {
-		if !s.isRunning.Load() {
-			return horai.ErrNotReady
-		}
-
-		if lastRequestID == nil {
-			lastRequestID = new(state.LastRequestID)
-		}
-
-		var reason error
-
-		switch {
-		case state.Unmanaged:
-			reason = horai.ErrTaskUnmanaged
-		case state.Status == horai.TaskStatusCompleted:
-			reason = horai.ErrTaskCompleted
-		case state.Status == horai.TaskStatusDisabled:
-			reason = horai.ErrTaskDisabled
-		case state.RunRequestID != "" || state.RunStartedAt != 0 || task.dispatched.Load() || state.LastRequestID != *lastRequestID:
-			// A competing request can finish before the fenced write retries.
-			reason = horai.ErrTaskAlreadyDispatched
-		case state.Status == horai.TaskStatusPaused:
-			reason = horai.ErrTaskPaused
-		}
-
-		if reason != nil {
-			return fmt.Errorf("%w: %w", horai.ErrInvalidTransition, reason)
-		}
-
-		transition.RequestRun(state, requestID, s.opts.clock.Now())
-
-		return nil
-	})
 }
 
 // startedWithin reports whether the task started a run — finished

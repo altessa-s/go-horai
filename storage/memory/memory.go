@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/altessa-s/go-horai"
+	"github.com/altessa-s/go-horai/internal/transition"
 	"github.com/altessa-s/go-horai/query"
 )
 
@@ -72,6 +73,7 @@ func (m *Store) CreateTask(_ context.Context, state *horai.TaskState) (bool, err
 	}
 
 	next := cloneTaskState(state)
+	next.LastError = transition.NormalizeLastError(next.LastError)
 	next.Revision = 1
 	m.tasks[state.ID] = next
 
@@ -89,6 +91,7 @@ func (m *Store) ReplaceTaskIf(_ context.Context, state *horai.TaskState, expect 
 	}
 
 	next := cloneTaskState(state)
+	next.LastError = transition.NormalizeLastError(next.LastError)
 	next.Revision = cur.Revision + 1
 	m.tasks[state.ID] = next
 
@@ -461,7 +464,7 @@ func (m *Store) FinishRun(_ context.Context, id, runID string, result horai.RunR
 	state.RunStartedAt = 0
 	state.RunLeaseUntil = 0
 	state.RunLeaseID = ""
-	state.LastError = result.Error
+	state.LastError = transition.NormalizeLastError(result.Error)
 
 	if state.RunRequestID != "" {
 		state.LastRequestID = state.RunRequestID

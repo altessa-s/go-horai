@@ -630,18 +630,6 @@ func TestControlProcesses(t *testing.T) {
 				run  func(*testing.T, controlFixture)
 			}{
 				{"request_to_history", controlRequestToHistory},
-				{"priority_periodic", func(t *testing.T, f controlFixture) {
-					controlPriority(t, f, controlHourly, time.Time{}, "scheduled", horai.TaskStatusActive)
-				}},
-				{"priority_one_shot", func(t *testing.T, f controlFixture) {
-					controlPriority(t, f, "", controlLastActivation, "scheduled", horai.TaskStatusCompleted)
-				}},
-				{"priority_last_activation", func(t *testing.T, f controlFixture) {
-					controlPriority(t, f, controlLastCron, time.Time{}, "scheduled", horai.TaskStatusCompleted)
-				}},
-				{"priority_over_skip", func(t *testing.T, f controlFixture) {
-					controlPriority(t, f, "", controlLastActivation, "skip", horai.TaskStatusCompleted)
-				}},
 				{"changed_occurrence", controlChangedOccurrence},
 				{"kill_after_claim_active", func(t *testing.T, f controlFixture) {
 					controlRecover(t, f, controlHourly, false, horai.TaskStatusActive)
@@ -659,6 +647,32 @@ func TestControlProcesses(t *testing.T) {
 				t.Run(scenario.name, func(t *testing.T) {
 					f := newControlFixture(t, db, backend.dialect, dsn, controlLastActivation.Add(-time.Second))
 					scenario.run(t, f)
+				})
+			}
+
+			for _, scenario := range []struct {
+				name, schedule, hook string
+				runAt                time.Time
+				status               horai.TaskStatus
+			}{
+				{"priority_periodic", controlHourly, "scheduled", time.Time{}, horai.TaskStatusActive},
+				{"priority_one_shot", "", "scheduled", controlLastActivation, horai.TaskStatusCompleted},
+				{"priority_last_activation", controlLastCron, "scheduled", time.Time{}, horai.TaskStatusCompleted},
+				{"priority_over_skip", "", "skip", controlLastActivation, horai.TaskStatusCompleted},
+			} {
+				t.Run(scenario.name, func(t *testing.T) {
+					for _, order := range []struct {
+						name          string
+						claimedBefore bool
+					}{
+						{"accepted_before_stale_write", false},
+						{"claimed_before_stale_write", true},
+					} {
+						t.Run(order.name, func(t *testing.T) {
+							f := newControlFixture(t, db, backend.dialect, dsn, controlLastActivation.Add(-time.Second))
+							controlPriority(t, f, scenario.schedule, scenario.runAt, scenario.hook, scenario.status, order.claimedBefore)
+						})
+					}
 				})
 			}
 		})
@@ -736,12 +750,12 @@ func (f controlFixture) finish(t *testing.T, requestID string, status horai.Task
 	return state
 }
 
-func controlPriority(t *testing.T, f controlFixture, schedule string, runAt time.Time, hook string, status horai.TaskStatus) {
+func controlPriority(t *testing.T, f controlFixture, schedule string, runAt time.Time, hook string, status horai.TaskStatus, claimedBefore bool) {
 	t.Helper()
 
 	// Register both workers before the occurrence becomes due. Hold a's
-	// stale write while the controller accepts the request. Start b after
-	// the stale write loses, while a has yet to return from the hook.
+	// stale write while the controller accepts the request. Keep a in the
+	// hook until the stale write has lost and b has entered the function.
 	due := controlLastActivation
 	if schedule == controlHourly {
 		due = f.base.Now.Add(time.Hour)
@@ -760,19 +774,31 @@ func controlPriority(t *testing.T, f controlFixture, schedule string, runAt time
 	a.wait(t, controlBeforeDue)
 	request := f.request(t, controlJob)
 
+	startRequest := func() {
+		b.signal(t, "advance")
+		b.wait(t, "advanced")
+		b.signal(t, "start")
+		b.wait(t, "invoked")
+	}
+	if claimedBefore {
+		startRequest()
+	}
+
 	a.signal(t, "write")
 	lost := a.result(t, controlAfterWrite)
 	require.Empty(t, lost.Error)
 	require.True(t, lost.Conflict, "the stale scheduled write won")
 	pending := f.state(t, controlJob)
 	require.Equal(t, request.RunRequestID, pending.RunRequestID)
-	require.Zero(t, pending.RunStartedAt)
 	require.Equal(t, hook == "skip", pending.SkipNextRun)
 
-	b.signal(t, "advance")
-	b.wait(t, "advanced")
-	b.signal(t, "start")
-	b.wait(t, "invoked")
+	if claimedBefore {
+		require.NotZero(t, pending.RunStartedAt)
+	} else {
+		require.Zero(t, pending.RunStartedAt)
+		startRequest()
+	}
+
 	a.signal(t, "resume-dispatch")
 
 	state := f.finish(t, request.RunRequestID, status, a, b)

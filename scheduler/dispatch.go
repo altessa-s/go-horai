@@ -87,14 +87,17 @@ func (s *Scheduler) tick() {
 	started := s.opts.clock.Now()
 	defer func() { s.metrics.TickDone(s.since(started)) }()
 
-	// Skip execution if not the leader
-	if !s.isLeader() {
+	leader := s.isLeader()
+	// Sample on followers as well so their instance records report readiness.
+	ready := s.isReady(false)
+
+	if !leader {
 		s.logger.DebugContext(s.stopCtx, "skipping tick: not leader")
 		return
 	}
 
 	// Skip execution if subsystems are not ready
-	if !s.isReady(false) {
+	if !ready {
 		s.logger.DebugContext(s.stopCtx, "skipping tick: subsystems not ready")
 		return
 	}

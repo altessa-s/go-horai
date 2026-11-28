@@ -65,39 +65,6 @@ func postgresControlIsolation(t *testing.T, dsn string) {
 	}
 }
 
-func postgresFinishRunDiagnostic(t *testing.T, s storagetest.ControlTestStore) {
-	t.Helper()
-
-	ctx := t.Context()
-	ok, err := s.CreateTask(ctx, &horai.TaskState{
-		ID: "diagnostic", Status: horai.TaskStatusActive, RunRequestID: "request", RunRequestedAt: 10,
-	})
-	require.NoError(t, err)
-	require.True(t, ok)
-	ok, err = s.ClaimRequestedRun(ctx, "diagnostic", horai.RequestedRunClaim{
-		RequestID: "request", RunID: "run", StartedAt: 20, LeaseUntil: 30,
-	})
-	require.NoError(t, err)
-	require.True(t, ok)
-
-	prefix := strings.Repeat("🌱", horai.MaxLastErrorLength-3)
-	ok, err = s.FinishRun(ctx, "diagnostic", "run", horai.RunResult{
-		StartedAt: 20, EndedAt: 22, Error: prefix + "\x00\xff\xfeextra",
-	})
-	require.NoError(t, err)
-	require.True(t, ok)
-
-	got, err := s.GetTask(ctx, "diagnostic")
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Equal(t, prefix+"���", got.LastError)
-	require.Zero(t, got.RunStartedAt)
-	require.Zero(t, got.RunLeaseUntil)
-	require.Empty(t, got.RunRequestID)
-	require.Zero(t, got.RunRequestedAt)
-	require.Equal(t, "request", got.LastRequestID)
-}
-
 func postgresLegacyInstancesTableName(t *testing.T, db *sql.DB, dsn string) {
 	t.Helper()
 

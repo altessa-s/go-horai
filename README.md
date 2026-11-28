@@ -65,9 +65,15 @@ Pass zero to omit the revision check. A schedule override survives worker restar
 `RequestRun` accepts one pending request per active or paused task with no unfinished run. An eligible worker that registered
 the task gives the request priority over scheduled dispatch and skip. The request ID stays in `RunRequestID` until the worker
 confirms the finish and moves it to `LastRequestID`.
-A history entry for the run carries the `MANUAL` trigger and the request ID when history recording succeeds. A worker that dies
-before confirming the finish can leave the request to be retried after its run lease expires. Task functions can read the stable
-request ID with `task.RunFromContext` and use it to deduplicate effects across attempts.
+A worker that dies before confirming the finish can leave the request to be retried after its run lease expires. Task functions
+can read the stable request ID with `task.RunFromContext` and use it to deduplicate effects across attempts.
+
+When history recording succeeds, `storage/memory` and `storage/sqldb` preserve the `MANUAL` trigger and request ID in the
+history entry. The selected history store determines which fields are available, including when task state and history use
+separate stores. ClickHouse, MongoDB and Redis history entries return an unspecified trigger and an empty request ID.
+To read the latest run for each task on a page, type-assert the selected history store to `horai.LatestHistoryReader` and pass
+the page's task IDs to `LatestHistory`. If the store lacks that port, call `ListHistory` for each task with
+`horai.HistoryPage{Limit: 1}`.
 
 `Controller.Instances` returns scheduler heartbeat records ordered by ID, including records that have expired. Each record
 reports running, leadership and readiness flags, registered and executing task counts, and available slots. For one combined
@@ -96,4 +102,4 @@ Clock and Metrics are owned ports. Factories, gRPC, CEL, OpenTelemetry, health i
 Dependencies point inward: the domain owns ports, the scheduler orchestrates them,
 and storage adapters implement them. The application owns configuration and startup.
 See [Docker tests](integration/docker/README.md) for backend verification.
-The proof command is `make vet && make lint && make test-all && make test-integration && make generate`.
+The proof command is `make vet && make lint && make test-all && make test-integration && make test-integration-docker && make generate`.

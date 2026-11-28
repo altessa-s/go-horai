@@ -4,5 +4,7 @@
 
 // Package scheduler orchestrates durable task execution over horai ports.
 // A store implementing the horai.ControlStore interface enables instance heartbeats
-// and makes [Scheduler.Trigger] store a manual run request for a scheduler tick.
+// and lets ticks claim stored requests created by the controller. [Scheduler.Trigger]
+// dispatches a manual run locally with an empty request ID. A stored request
+// accepted concurrently is separate and both runs can execute.
 package scheduler

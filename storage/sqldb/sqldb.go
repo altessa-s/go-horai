@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/altessa-s/go-horai"
+	"github.com/altessa-s/go-horai/internal/transition"
 	"github.com/altessa-s/go-horai/query"
 	"github.com/altessa-s/go-horai/task"
 
@@ -311,7 +312,7 @@ func (s *Store) FinishRun(ctx context.Context, id, runID string, result horai.Ru
 		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt,
 		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt == 0,
 		result.StartedAt, result.EndedAt,
-		result.Success, sanitizeLastError(result.Error),
+		result.Success, transition.NormalizeLastError(result.Error),
 		id, runID,
 	)
 }
@@ -575,31 +576,8 @@ func taskArgs(state *horai.TaskState) ([]any, error) {
 		state.SkipNextRun, state.DisableHistory, state.Unmanaged, state.OneShot,
 		string(meta), state.CreatedAt, state.UpdatedAt,
 		max(state.ConfigRevision, 1), state.ScheduleRevision, state.DeclaredSchedule, state.ScheduleOverridden,
-		sanitizeLastError(state.LastError), state.RunRequestID, state.RunRequestedAt, state.LastRequestID,
+		transition.NormalizeLastError(state.LastError), state.RunRequestID, state.RunRequestedAt, state.LastRequestID,
 	}, nil
-}
-
-// sanitizeLastError replaces NUL and each invalid UTF-8 byte with U+FFFD and
-// keeps at most MaxLastErrorLength characters.
-func sanitizeLastError(value string) string {
-	var b strings.Builder
-
-	count := 0
-	for _, r := range value {
-		if count == horai.MaxLastErrorLength {
-			break
-		}
-
-		if r == 0 {
-			r = utf8.RuneError
-		}
-
-		count++
-
-		b.WriteRune(r)
-	}
-
-	return b.String()
 }
 
 // rowScanner is the common part of *sql.Row and *sql.Rows.

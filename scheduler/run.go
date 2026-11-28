@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/altessa-s/go-horai/internal/transition"
 	"github.com/altessa-s/go-horai/schedule"
 
 	corectx "github.com/altessa-s/go-atlas-core/context"
@@ -196,7 +197,7 @@ func (s *Scheduler) executeTask(ctx context.Context, pt pendingTask) {
 	finished, err := s.storage.FinishRun(recCtx, state.ID, runID, horai.RunResult{
 		StartedAt: startTime.Unix(), EndedAt: endTime.Unix(), NextRunAt: nextRunAt,
 		RunAt: state.RunAt, Schedule: state.Schedule, ScheduleRevision: state.ScheduleRevision,
-		Success: success, Error: lastErrorText(errorText),
+		Success: success, Error: transition.NormalizeLastError(errorText),
 	})
 	if err != nil {
 		s.logger.ErrorContext(recCtx, "failed to finish task run", slog.String("task_id", state.ID), slog.Any("error", err))
@@ -230,19 +231,6 @@ func (s *Scheduler) claimRun(ctx context.Context, state *horai.TaskState, run sc
 		NextRunAt: state.NextRunAt, RunAt: state.RunAt,
 		StartedAt: startedAt, RunID: run.ID, LeaseUntil: leaseUntil,
 	})
-}
-
-func lastErrorText(text string) string {
-	characters := 0
-	for offset := range text {
-		if characters == horai.MaxLastErrorLength {
-			return text[:offset]
-		}
-
-		characters++
-	}
-
-	return text
 }
 
 // calculateNextRun computes the next run time based on the cron schedule.
