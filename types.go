@@ -101,9 +101,9 @@ type TaskState struct {
 	ScheduleOverridden bool `json:"schedule_overridden,omitempty"`
 	// LastError is the error text of the last finished run, empty on success.
 	LastError string `json:"last_error,omitempty"`
-	// RunRequestID identifies the accepted request until its run finishes or it is discarded.
+	// A nonempty RunRequestID marks an accepted request until its run finishes or it is discarded.
 	RunRequestID string `json:"run_request_id,omitempty"`
-	// RunRequestedAt is the acceptance time in Unix seconds.
+	// RunRequestedAt is the informational acceptance time in Unix seconds and may be zero.
 	RunRequestedAt int64 `json:"run_requested_at,omitempty"`
 	// LastRequestID identifies the most recent request whose run finished.
 	LastRequestID string `json:"last_request_id,omitempty"`

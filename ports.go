@@ -69,7 +69,8 @@ type Store interface {
 
 // RunRequestStore finds and claims stored run requests.
 type RunRequestStore interface {
-	// RequestedRuns returns tasks with a request and no unfinished run, ordered by ID regardless of status.
+	// RequestedRuns returns tasks with a nonempty RunRequestID and no unfinished run,
+	// ordered by ID regardless of status.
 	RequestedRuns(context.Context) iter.Seq2[*TaskState, error]
 	// ClaimRequestedRun validates the claim and atomically checks the request ID, task kind and occurrence.
 	// Only active or paused tasks without an unfinished run qualify. An active task becomes running,
@@ -96,9 +97,10 @@ type InstanceStore interface {
 //
 // A control backend persists the control fields of [TaskState] and [TaskHistory] and normalizes
 // ConfigRevision to at least one on reads, creates and replacements. Scheduled claims refuse tasks
-// with a stored request. Finish stores the last error, moves a pending request to LastRequestID and
-// clears the request fields. It advances or exhausts a periodic schedule only when both the schedule
-// text and revision still match. Claims, renewals and finishes leave both configuration revisions intact.
+// with a nonempty RunRequestID. Finish stores the last error, copies a nonempty RunRequestID to
+// LastRequestID and clears RunRequestID and RunRequestedAt. It advances or exhausts a periodic
+// schedule only when both the schedule text and revision still match. Claims, renewals and finishes
+// leave both configuration revisions intact.
 type ControlStore interface {
 	TaskStore
 	RunRequestStore

@@ -81,7 +81,8 @@ func ResetSchedule(state *horai.TaskState, now, next time.Time) {
 	configured(state, now)
 }
 
-// RequestRun records an accepted request without changing configuration.
+// RequestRun records an acceptance with a nonempty id without changing configuration.
+// The timestamp is informational and can be zero at the Unix epoch.
 func RequestRun(state *horai.TaskState, id string, now time.Time) {
 	state.RunRequestID = id
 	state.RunRequestedAt = now.Unix()

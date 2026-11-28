@@ -465,11 +465,12 @@ func (m *Store) FinishRun(_ context.Context, id, runID string, result horai.RunR
 
 	if state.RunRequestID != "" {
 		state.LastRequestID = state.RunRequestID
-		state.RunRequestID = ""
-		state.RunRequestedAt = 0
 	}
 
+	state.RunRequestID = ""
+	state.RunRequestedAt = 0
 	state.UpdatedAt = result.EndedAt
+
 	if result.Success {
 		state.Failures = 0
 	} else {

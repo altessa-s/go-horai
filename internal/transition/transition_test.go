@@ -137,6 +137,11 @@ func TestRequestEffects(t *testing.T) {
 	require.Equal(t, "finished", state.LastRequestID)
 	require.EqualValues(t, 5, state.ConfigRevision)
 	require.EqualValues(t, 4, state.ScheduleRevision)
+
+	transition.RequestRun(state, "epoch", time.Unix(0, 0))
+	require.Equal(t, "epoch", state.RunRequestID)
+	require.Zero(t, state.RunRequestedAt)
+	require.Zero(t, state.UpdatedAt)
 }
 
 func TestRegistrationRevisions(t *testing.T) {

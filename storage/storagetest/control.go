@@ -6,6 +6,7 @@
 package storagetest
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"sync"
@@ -30,6 +31,7 @@ var controlContracts = []struct {
 	{"RequestedOneShot", requestedOneShot},
 	{"FinishScheduleDecision", finishScheduleDecision},
 	{"RequestAcceptance", requestAcceptance},
+	{"ConcurrentRequestAcceptance", concurrentRequestAcceptance},
 	{"ControlHistory", controlHistory},
 	{"InstanceRecords", instanceRecords},
 	{"ConcurrentInstanceClaim", concurrentInstanceClaim},
@@ -121,21 +123,35 @@ func checkControlReads(t *testing.T, store ControlTestStore, want *horai.TaskSta
 	require.Equal(t, want, readControlTask(t, store, want.ID))
 	require.Equal(t, []*horai.TaskState{want}, collectRecords(t, store.Tasks(ctx)))
 	require.Equal(t, []*horai.TaskState{want}, collectRecords(t, store.DueTasks(ctx, want.NextRunAt)))
-	require.Equal(t, []*horai.TaskState{want}, collectRecords(t, store.UnfinishedRuns(ctx)))
+
+	if want.RunStartedAt == 0 {
+		require.Equal(t, []*horai.TaskState{want}, collectRecords(t, store.RequestedRuns(ctx)))
+		require.Empty(t, collectRecords(t, store.UnfinishedRuns(ctx)))
+	} else {
+		require.Equal(t, []*horai.TaskState{want}, collectRecords(t, store.UnfinishedRuns(ctx)))
+		require.Empty(t, collectRecords(t, store.RequestedRuns(ctx)))
+	}
 }
 
 func configRevision(t *testing.T, store ControlTestStore) {
 	for _, rev := range []int64{0, -1} {
 		state := controlTask(fmt.Sprintf("config-%d", rev))
 		state.ConfigRevision = rev
-		stored := createControlTask(t, store, state)
-		require.EqualValues(t, 1, stored.ConfigRevision)
+		createControlTask(t, store, state)
 		require.Equal(t, rev, state.ConfigRevision)
 
-		fence := horai.FenceOf(stored)
-		stored.ConfigRevision = rev
-		require.True(t, replaceControlTask(t, store, stored, fence))
-		require.EqualValues(t, 1, readControlTask(t, store, state.ID).ConfigRevision)
+		want := *state
+		want.ConfigRevision, want.Revision = 1, 1
+		checkControlReads(t, store, &want)
+
+		fence := horai.FenceOf(&want)
+		state.RunStartedAt, state.LastRunID = 95, "unfinished"
+		require.True(t, replaceControlTask(t, store, state, fence))
+		want.RunStartedAt, want.LastRunID = state.RunStartedAt, state.LastRunID
+		want.Revision++
+		checkControlReads(t, store, &want)
+
+		require.NoError(t, store.DeleteTask(t.Context(), state.ID))
 	}
 }
 
@@ -147,7 +163,15 @@ func requestedRuns(t *testing.T, store ControlTestStore) {
 		state := controlTask(fmt.Sprintf("request-%d", i))
 		state.Status = statuses[i]
 		state.NextRunAt = 1000
-		want[i] = createControlTask(t, store, state)
+
+		if state.Status == horai.TaskStatusActive {
+			state.RunRequestedAt = 0
+		}
+
+		expected := *state
+		expected.Revision = 1
+		want[i] = &expected
+		require.Equal(t, want[i], createControlTask(t, store, state))
 	}
 
 	inFlight := controlTask("request-in-flight")
@@ -155,8 +179,10 @@ func requestedRuns(t *testing.T, store ControlTestStore) {
 	createControlTask(t, store, inFlight)
 
 	withoutRequest := controlTask("no-request")
-	withoutRequest.RunRequestID, withoutRequest.RunRequestedAt = "", 0
-	createControlTask(t, store, withoutRequest)
+	withoutRequest.RunRequestID = ""
+	expected := *withoutRequest
+	expected.Revision = 1
+	require.Equal(t, &expected, createControlTask(t, store, withoutRequest))
 
 	require.Equal(t, want, collectRecords(t, store.RequestedRuns(t.Context())))
 }
@@ -171,7 +197,7 @@ func requestedClaimFences(t *testing.T, store ControlTestStore) {
 		change func(*horai.TaskState)
 	}{
 		{"stale-request", func(s *horai.TaskState) { s.RunRequestID = "other" }},
-		{"no-request", func(s *horai.TaskState) { s.RunRequestID, s.RunRequestedAt = "", 0 }},
+		{"no-request", func(s *horai.TaskState) { s.RunRequestID = "" }},
 		{"unfinished", func(s *horai.TaskState) { s.RunStartedAt = 90 }},
 		{"disabled", func(s *horai.TaskState) { s.Status = horai.TaskStatusDisabled }},
 		{"completed", func(s *horai.TaskState) { s.Status = horai.TaskStatusCompleted }},
@@ -226,38 +252,41 @@ type controlRaceResult struct {
 	err error
 }
 
-func checkSingleWinner(t *testing.T, attempt func(int) (bool, error)) {
+func checkSingleWinner(t *testing.T, attempt func(int) (bool, error)) int {
 	t.Helper()
 
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		results [controlRacers]controlRaceResult
+	)
 
 	start := make(chan struct{})
-	results := make(chan controlRaceResult, controlRacers)
 
 	for i := range controlRacers {
 		wg.Go(func() {
 			<-start
 
-			won, err := attempt(i)
-			results <- controlRaceResult{won: won, err: err}
+			results[i].won, results[i].err = attempt(i)
 		})
 	}
 
 	close(start)
 	wg.Wait()
-	close(results)
 
-	winners := 0
+	winner := -1
 
-	for result := range results {
+	for i, result := range results {
 		require.NoError(t, result.err)
 
 		if result.won {
-			winners++
+			require.Equal(t, -1, winner, "attempts %d and %d both won", winner, i)
+			winner = i
 		}
 	}
 
-	require.Equal(t, 1, winners)
+	require.NotEqual(t, -1, winner, "no attempt won")
+
+	return winner
 }
 
 func concurrentRequestedClaim(t *testing.T, store ControlTestStore) {
@@ -269,50 +298,60 @@ func concurrentRequestedClaim(t *testing.T, store ControlTestStore) {
 			before := createControlTask(t, store, state)
 
 			ctx := t.Context()
-			claim := controlClaim()
 
-			checkSingleWinner(t, func(i int) (bool, error) {
-				c := claim
-				c.RunID = fmt.Sprintf("manual-run-%d", i)
+			var claims [controlRacers]horai.RequestedRunClaim
+			for i := range claims {
+				claims[i] = controlClaim()
+				claims[i].RunID = fmt.Sprintf("manual-run-%d", i)
+				claims[i].StartedAt += int64(i)
+				claims[i].LeaseUntil += int64(i)
+			}
 
-				return store.ClaimRequestedRun(ctx, state.ID, c)
+			winner := checkSingleWinner(t, func(i int) (bool, error) {
+				return store.ClaimRequestedRun(ctx, state.ID, claims[i])
 			})
 
-			checkRequestedRunLifecycle(t, store, before, claim)
+			loser := (winner + 1) % len(claims)
+			checkRequestedRunLifecycle(t, store, before, claims[winner], claims[loser].RunID)
 		})
 	}
 }
 
-func checkRequestedRunLifecycle(t *testing.T, store ControlTestStore, before *horai.TaskState, claim horai.RequestedRunClaim) {
+func checkRequestedRunLifecycle(t *testing.T, store ControlTestStore, before *horai.TaskState, claim horai.RequestedRunClaim, loserID string) {
 	t.Helper()
 
 	ctx := t.Context()
-	claimed := readControlTask(t, store, before.ID)
-	require.NotEmpty(t, claimed.LastRunID)
-
 	want := *before
+
 	if want.Status == horai.TaskStatusActive {
 		want.Status = horai.TaskStatusRunning
 	}
 
 	want.Revision++
 	want.RunStartedAt, want.UpdatedAt = claim.StartedAt, claim.StartedAt
-	want.LastRunID, want.RunLeaseID, want.RunLeaseUntil = claimed.LastRunID, claimed.LastRunID, claim.LeaseUntil
-	require.Equal(t, &want, claimed)
+	want.LastRunID, want.RunLeaseID, want.RunLeaseUntil = claim.RunID, claim.RunID, claim.LeaseUntil
+	require.Equal(t, &want, readControlTask(t, store, before.ID))
 
-	renewed, err := store.RenewRun(ctx, before.ID, claimed.LastRunID, 150)
+	leaseUntil := claim.LeaseUntil + 10
+	renewed, err := store.RenewRun(ctx, before.ID, claim.RunID, leaseUntil)
 	require.NoError(t, err)
 	require.True(t, renewed)
 
 	want.Revision++
-	want.RunLeaseUntil = 150
-	require.Equal(t, &want, readControlTask(t, store, before.ID))
+	want.RunLeaseUntil = leaseUntil
+	renewedState := readControlTask(t, store, before.ID)
+	require.Equal(t, &want, renewedState)
 
 	result := horai.RunResult{
-		StartedAt: claim.StartedAt, EndedAt: 130, NextRunAt: 160,
+		StartedAt: claim.StartedAt, EndedAt: claim.StartedAt + 10, NextRunAt: 160,
 		Schedule: before.Schedule, ScheduleRevision: before.ScheduleRevision, Error: "manual failure",
 	}
-	requireFinishControlRun(t, store, before.ID, claimed.LastRunID, result)
+	finished, err := store.FinishRun(ctx, before.ID, loserID, result)
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.Equal(t, renewedState, readControlTask(t, store, before.ID))
+
+	requireFinishControlRun(t, store, before.ID, claim.RunID, result)
 
 	want.Revision++
 	want.RunStartedAt, want.RunLeaseUntil, want.RunLeaseID = 0, 0, ""
@@ -335,7 +374,17 @@ func requestedOneShot(t *testing.T, store ControlTestStore) {
 	state := controlTask("one-shot")
 	state.OneShot, state.RunAt, state.Schedule = true, 200, ""
 	state.NextRunAt = state.RunAt
+	state.RunRequestedAt = 0
 	before := createControlTask(t, store, state)
+	require.Equal(t, "request", before.RunRequestID)
+	require.Zero(t, before.RunRequestedAt)
+
+	scheduled, err := store.ClaimRun(t.Context(), state.ID, horai.RunClaim{
+		NextRunAt: state.NextRunAt, RunAt: state.RunAt, StartedAt: 200, RunID: "scheduled", LeaseUntil: 220,
+	})
+	require.NoError(t, err)
+	require.False(t, scheduled)
+	require.Equal(t, before, readControlTask(t, store, state.ID))
 
 	claim := controlClaim()
 	claim.OneShot, claim.RunAt = true, state.RunAt
@@ -371,8 +420,11 @@ func finishScheduleDecision(t *testing.T, store ControlTestStore) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := controlTask(tc.name)
-			state.RunRequestID, state.RunRequestedAt = "", 0
+			state.RunRequestID = ""
 			before := createControlTask(t, store, state)
+			require.Empty(t, before.RunRequestID)
+			require.EqualValues(t, 90, before.RunRequestedAt)
+
 			claim := horai.RunClaim{NextRunAt: state.NextRunAt, StartedAt: 120, RunID: "scheduled", LeaseUntil: 140}
 			won, err := store.ClaimRun(t.Context(), state.ID, claim)
 			require.NoError(t, err)
@@ -389,6 +441,8 @@ func finishScheduleDecision(t *testing.T, store ControlTestStore) {
 			require.Equal(t, tc.wantNext, done.NextRunAt)
 			require.Empty(t, done.LastError)
 			require.Equal(t, before.LastRequestID, done.LastRequestID)
+			require.Empty(t, done.RunRequestID)
+			require.Zero(t, done.RunRequestedAt)
 			require.Equal(t, before.ConfigRevision, done.ConfigRevision)
 			require.Equal(t, before.ScheduleRevision, done.ScheduleRevision)
 			require.Equal(t, before.Revision+2, done.Revision)
@@ -409,8 +463,10 @@ func controlHistory(t *testing.T, store ControlTestStore) {
 	require.Equal(t, []*horai.TaskHistory{entry}, listed)
 }
 
+var acceptanceOperations = []string{"disable", "scheduled-claim", "registration", "skip-one-shot"}
+
 func requestAcceptance(t *testing.T, store ControlTestStore) {
-	for _, operation := range []string{"disable", "scheduled-claim", "registration"} {
+	for _, operation := range acceptanceOperations {
 		for _, requestFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/request-first=%t", operation, requestFirst), func(t *testing.T) {
 				checkAcceptanceOrder(t, store, operation, requestFirst)
@@ -419,90 +475,182 @@ func requestAcceptance(t *testing.T, store ControlTestStore) {
 	}
 }
 
-func checkAcceptanceOrder(t *testing.T, store ControlTestStore, operation string, requestFirst bool) {
+func createAcceptanceTask(t *testing.T, store ControlTestStore, operation string) *horai.TaskState {
 	t.Helper()
 
 	state := controlTask(t.Name())
 	state.RunRequestID, state.RunRequestedAt = "", 0
+
+	if operation == "skip-one-shot" {
+		state.OneShot, state.RunAt, state.Schedule = true, state.NextRunAt, ""
+		state.DeclaredSchedule, state.ScheduleOverridden = "", false
+		state.SkipNextRun = true
+	}
+
+	want := *state
+	want.Revision = 1
 	snapshot := createControlTask(t, store, state)
-	fence := horai.FenceOf(snapshot)
+	require.Equal(t, &want, snapshot)
 
-	requested := *snapshot
-	requested.RunRequestID, requested.RunRequestedAt = "accepted", 105
-	requested.UpdatedAt = 105
-
-	if requestFirst {
-		require.True(t, replaceControlTask(t, store, &requested, fence))
-		require.False(t, writeAgainstRequest(t, store, operation, snapshot))
-		current := readControlTask(t, store, state.ID)
-		require.Equal(t, requested.RunRequestID, current.RunRequestID)
-		require.Equal(t, requested.RunRequestedAt, current.RunRequestedAt)
-
-		if operation != "scheduled-claim" {
-			require.True(t, writeAgainstRequest(t, store, operation, current))
-		}
-	} else {
-		require.True(t, writeAgainstRequest(t, store, operation, snapshot))
-		require.False(t, replaceControlTask(t, store, &requested, fence))
-		current := readControlTask(t, store, state.ID)
-		require.Empty(t, current.RunRequestID)
-		require.Zero(t, current.RunRequestedAt)
-	}
-
-	final := readControlTask(t, store, state.ID)
-	if requestFirst && operation != "disable" {
-		require.Equal(t, requested.RunRequestID, final.RunRequestID)
-		require.Equal(t, requested.RunRequestedAt, final.RunRequestedAt)
-	} else {
-		require.Empty(t, final.RunRequestID)
-		require.Zero(t, final.RunRequestedAt)
-	}
-
-	checkAcceptanceWinner(t, operation, requestFirst, final)
+	return snapshot
 }
 
-func writeAgainstRequest(t *testing.T, store ControlTestStore, operation string, snapshot *horai.TaskState) bool {
+func checkAcceptanceOrder(t *testing.T, store ControlTestStore, operation string, requestFirst bool) {
 	t.Helper()
 
+	snapshot := createAcceptanceTask(t, store, operation)
+	requested := acceptedRequest(snapshot)
+	ctx := t.Context()
+
+	if !requestFirst {
+		next, write := acceptanceCompetitor(ctx, store, operation, snapshot)
+		matched, err := write()
+		require.NoError(t, err)
+		require.True(t, matched)
+		beforeRefusal := readControlTask(t, store, snapshot.ID)
+		require.Equal(t, &next, beforeRefusal)
+		require.False(t, replaceControlTask(t, store, &requested, horai.FenceOf(snapshot)))
+		require.Equal(t, beforeRefusal, readControlTask(t, store, snapshot.ID))
+
+		return
+	}
+
+	require.True(t, replaceControlTask(t, store, &requested, horai.FenceOf(snapshot)))
+	beforeRefusal := readControlTask(t, store, snapshot.ID)
+	require.Equal(t, &requested, beforeRefusal)
+
+	_, write := acceptanceCompetitor(ctx, store, operation, snapshot)
+	matched, err := write()
+	require.NoError(t, err)
+	require.False(t, matched)
+	require.Equal(t, beforeRefusal, readControlTask(t, store, snapshot.ID))
+
+	if operation == "disable" || operation == "registration" {
+		next, retry := acceptanceCompetitor(ctx, store, operation, beforeRefusal)
+		matched, err := retry()
+		require.NoError(t, err)
+		require.True(t, matched)
+		require.Equal(t, &next, readControlTask(t, store, snapshot.ID))
+	}
+}
+
+func acceptedRequest(snapshot *horai.TaskState) horai.TaskState {
 	next := *snapshot
+	next.RunRequestID, next.RunRequestedAt = "accepted", 105
+	next.UpdatedAt = 105
+	next.Revision++
+
+	return next
+}
+
+func acceptanceCompetitor(ctx context.Context, store ControlTestStore, operation string, snapshot *horai.TaskState) (horai.TaskState, func() (bool, error)) {
+	next := *snapshot
+	next.Revision++
+	next.UpdatedAt = 110
 
 	switch operation {
 	case "disable":
 		next.Status = horai.TaskStatusDisabled
 		next.RunRequestID, next.RunRequestedAt = "", 0
+		next.ConfigRevision++
 	case "registration":
 		next.Description = "new registration"
+		next.ConfigRevision++
+	case "skip-one-shot":
+		next.Status = horai.TaskStatusCompleted
+		next.SkipNextRun = false
+		next.NextRunAt = 0
 	case "scheduled-claim":
-		won, err := store.ClaimRun(t.Context(), next.ID, horai.RunClaim{
-			NextRunAt: next.NextRunAt, StartedAt: 110, RunID: "scheduled", LeaseUntil: 140,
-		})
-		require.NoError(t, err)
+		claim := horai.RunClaim{
+			NextRunAt: snapshot.NextRunAt, StartedAt: 110, RunID: "scheduled", LeaseUntil: 140,
+		}
+		next.Status = horai.TaskStatusRunning
+		next.RunStartedAt, next.LastRunID = claim.StartedAt, claim.RunID
+		next.RunLeaseID, next.RunLeaseUntil = claim.RunID, claim.LeaseUntil
 
-		return won
+		return next, func() (bool, error) { return store.ClaimRun(ctx, snapshot.ID, claim) }
 	}
 
-	next.ConfigRevision++
+	fence := horai.FenceOf(snapshot)
+	candidate := next
 
-	return replaceControlTask(t, store, &next, horai.FenceOf(snapshot))
+	return next, func() (bool, error) { return store.ReplaceTaskIf(ctx, &candidate, fence) }
 }
 
-func checkAcceptanceWinner(t *testing.T, operation string, requestFirst bool, final *horai.TaskState) {
+func concurrentRequestAcceptance(t *testing.T, store ControlTestStore) {
+	for _, operation := range acceptanceOperations {
+		t.Run(operation, func(t *testing.T) {
+			checkConcurrentAcceptance(t, store, operation)
+		})
+	}
+}
+
+func checkConcurrentAcceptance(t *testing.T, store ControlTestStore, operation string) {
 	t.Helper()
 
-	switch operation {
-	case "disable":
-		require.Equal(t, horai.TaskStatusDisabled, final.Status)
-	case "registration":
-		require.Equal(t, "new registration", final.Description)
-	case "scheduled-claim":
-		if requestFirst {
-			require.Zero(t, final.RunStartedAt)
-			require.Equal(t, horai.TaskStatusActive, final.Status)
-		} else {
-			require.EqualValues(t, 110, final.RunStartedAt)
-			require.Equal(t, horai.TaskStatusRunning, final.Status)
-		}
+	snapshot := createAcceptanceTask(t, store, operation)
+	ctx := t.Context()
+	requested := acceptedRequest(snapshot)
+	competing, _ := acceptanceCompetitor(ctx, store, operation, snapshot)
+
+	attempts := [...]func(*horai.TaskState) (bool, error){
+		func(before *horai.TaskState) (bool, error) {
+			next := acceptedRequest(before)
+
+			return store.ReplaceTaskIf(ctx, &next, horai.FenceOf(before))
+		},
+		func(before *horai.TaskState) (bool, error) {
+			_, write := acceptanceCompetitor(ctx, store, operation, before)
+
+			return write()
+		},
 	}
+
+	var (
+		ready, done sync.WaitGroup
+		reads       [len(attempts)]struct {
+			snapshot *horai.TaskState
+			err      error
+		}
+		results [len(attempts)]controlRaceResult
+	)
+
+	start := make(chan struct{})
+
+	ready.Add(len(attempts))
+
+	for i, attempt := range attempts {
+		done.Go(func() {
+			before, err := store.GetTask(ctx, snapshot.ID)
+			reads[i].snapshot, reads[i].err = before, err
+
+			ready.Done()
+			<-start
+
+			if err == nil && before != nil {
+				results[i].won, results[i].err = attempt(before)
+			}
+		})
+	}
+
+	ready.Wait()
+	close(start)
+	done.Wait()
+
+	for i, read := range reads {
+		require.NoError(t, read.err)
+		require.Equal(t, snapshot, read.snapshot, "attempt %d must read the shared snapshot", i)
+		require.NoError(t, results[i].err)
+	}
+
+	require.NotEqual(t, results[0].won, results[1].won, "exactly one acceptance race attempt must win")
+
+	want := &competing
+	if results[0].won {
+		want = &requested
+	}
+
+	require.Equal(t, want, readControlTask(t, store, snapshot.ID))
 }
 
 func instanceRecords(t *testing.T, store ControlTestStore) {
@@ -554,14 +702,17 @@ func checkInstanceUpsertAndCleanup(t *testing.T, store ControlTestStore, claimed
 
 func concurrentInstanceClaim(t *testing.T, store ControlTestStore) {
 	ctx := t.Context()
-	checkSingleWinner(t, func(i int) (bool, error) {
-		return store.ClaimInstance(ctx, &horai.InstanceState{
+
+	var candidates [controlRacers]horai.InstanceState
+	for i := range candidates {
+		candidates[i] = horai.InstanceState{
 			ID: "shared", StartedAt: int64(i + 1), HeartbeatAt: 20, ExpiresAt: 30,
-		}, 20)
+		}
+	}
+
+	winner := checkSingleWinner(t, func(i int) (bool, error) {
+		return store.ClaimInstance(ctx, &candidates[i], 20)
 	})
 
-	instances := collectRecords(t, store.Instances(ctx))
-	require.Len(t, instances, 1)
-	require.Equal(t, "shared", instances[0].ID)
-	require.EqualValues(t, 30, instances[0].ExpiresAt)
+	require.Equal(t, []*horai.InstanceState{&candidates[winner]}, collectRecords(t, store.Instances(ctx)))
 }
