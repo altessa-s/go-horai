@@ -92,9 +92,6 @@ func testAbandonedRequest(t *testing.T, mode string) {
 		retryStore = store
 	}
 
-	second := controlEngine(t, retryStore, WithClock(clock), WithInstanceID(abandonedID))
-	require.NoError(t, second.Register(t.Context(), cfg))
-
 	clock.Advance(time.Second)
 
 	pending := controlState(t, store, cfg.ID)
@@ -120,7 +117,10 @@ func testAbandonedRequest(t *testing.T, mode string) {
 	require.NotZero(t, claimed.RunStartedAt)
 	require.Equal(t, pending.ConfigRevision, claimed.ConfigRevision)
 
+	clock.Advance(time.Second)
+	second := controlEngine(t, retryStore, WithClock(clock), WithInstanceID(abandonedID))
 	require.NoError(t, second.Start(t.Context()))
+	require.NoError(t, second.Register(t.Context(), cfg))
 
 	recovered := controlState(t, store, cfg.ID)
 	require.Equal(t, pending.Status, recovered.Status)
@@ -155,6 +155,38 @@ func testAbandonedRequest(t *testing.T, mode string) {
 	} else {
 		require.Equal(t, pending.Status, finished.Status)
 	}
+}
+
+func TestControlStaticSlotAdmitsManualFirst(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		s := controlEngine(t, store, WithMaxConcurrentTasks(1))
+		require.NoError(t, s.Start(t.Context()))
+
+		entered := make(chan string, 2)
+		release := make(chan struct{})
+
+		for _, id := range []string{"scheduled", "manual"} {
+			require.NoError(t, s.Register(t.Context(), task.Config{
+				ID: id, Schedule: "@every 1h", RunOnStart: id == "scheduled",
+				Func: func(context.Context) error { entered <- id; <-release; return nil },
+			}))
+		}
+
+		require.NoError(t, s.Trigger(t.Context(), "manual"))
+		s.tick()
+		synctest.Wait()
+		require.Len(t, entered, 1)
+		require.Equal(t, "manual", <-entered)
+
+		close(release)
+		synctest.Wait()
+		s.tick()
+		synctest.Wait()
+		require.Len(t, entered, 1)
+		require.Equal(t, "scheduled", <-entered)
+	})
 }
 
 type controlLeader struct {

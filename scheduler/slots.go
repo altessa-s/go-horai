@@ -17,11 +17,13 @@ import (
 type slotStrategy interface {
 	acquire(context.Context, schedtask.Priority, bool) (func(), bool)
 	status() (running, available, high int)
+	snapshot() (running, available, high int)
 }
 type staticSlots struct{ shared, reserved chan struct{} }
 type dynamicSlots struct {
 	mu                      sync.Mutex
 	running, high, reserved int
+	lastLimit               int
 	limit                   func() int
 }
 type unlimitedSlots struct{ dynamicSlots }
@@ -41,6 +43,10 @@ func newSlots(o *options) slotStrategy {
 	}
 }
 func (s *staticSlots) status() (int, int, int) {
+	return s.snapshot()
+}
+
+func (s *staticSlots) snapshot() (int, int, int) {
 	used, high := len(s.shared), len(s.reserved)
 
 	availableHigh := -1
@@ -50,7 +56,11 @@ func (s *staticSlots) status() (int, int, int) {
 
 	return used + high, cap(s.shared) + cap(s.reserved) - used - high, availableHigh
 }
-func (s *staticSlots) acquire(ctx context.Context, p schedtask.Priority, _ bool) (func(), bool) {
+func (s *staticSlots) acquire(ctx context.Context, p schedtask.Priority, wait bool) (func(), bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+
 	if p == schedtask.PriorityCritical {
 		return func() {}, true
 	}
@@ -64,17 +74,19 @@ func (s *staticSlots) acquire(ctx context.Context, p schedtask.Priority, _ bool)
 		default:
 		}
 
-		select {
-		case s.reserved <- struct{}{}:
-			return release(s.reserved), true
-		case s.shared <- struct{}{}:
-			return release(s.shared), true
-		case <-ctx.Done():
-			return nil, false
+		if wait {
+			select {
+			case s.reserved <- struct{}{}:
+				return release(s.reserved), true
+			case s.shared <- struct{}{}:
+				return release(s.shared), true
+			case <-ctx.Done():
+				return nil, false
+			}
 		}
 	}
 
-	if p == schedtask.PriorityLow {
+	if !wait || p == schedtask.PriorityLow {
 		select {
 		case s.shared <- struct{}{}:
 			return release(s.shared), true
@@ -90,18 +102,33 @@ func (s *staticSlots) acquire(ctx context.Context, p schedtask.Priority, _ bool)
 		return nil, false
 	}
 }
-func (s *dynamicSlots) status() (int, int, int) {
-	limit := 0
+func (s *dynamicSlots) sampleLimit() int {
 	if s.limit != nil {
-		limit = s.limit()
+		limit := s.limit()
+
+		s.mu.Lock()
+		s.lastLimit = limit
+		s.mu.Unlock()
+
+		return limit
 	}
 
+	return 0
+}
+
+func (s *dynamicSlots) status() (int, int, int) {
+	s.sampleLimit()
+
+	return s.snapshot()
+}
+
+func (s *dynamicSlots) snapshot() (int, int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	available := -1
-	if limit > 0 {
-		available = max(0, limit-s.running)
+	if s.lastLimit > 0 {
+		available = max(0, s.lastLimit-s.running)
 	}
 
 	return s.running, available, -1
@@ -111,10 +138,7 @@ func (s *dynamicSlots) acquire(_ context.Context, p schedtask.Priority, _ bool) 
 		return func() {}, true
 	}
 
-	limit := 0
-	if s.limit != nil {
-		limit = s.limit()
-	}
+	limit := s.sampleLimit()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -149,6 +173,10 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 	dispatched := 0
 
 	for _, pt := range pending {
+		if s.stopCtx.Err() != nil {
+			return
+		}
+
 		if !pt.task.claim() {
 			continue
 		}
@@ -162,11 +190,6 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 			dispatched++
 		}
 
-		if _, static := s.slots.(*staticSlots); static {
-			s.wg.Go(func() { defer pt.task.release(); s.runTaskWithSemaphore(pt) })
-			continue
-		}
-
 		release, ok := s.slots.acquire(s.stopCtx, pt.task.config.Priority, false)
 		if !ok {
 			pt.task.release()
@@ -177,7 +200,7 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 	}
 }
 
-// runTaskWithSemaphore acquires admission for static dispatch.
+// runTaskWithSemaphore waits for admission for a local Trigger.
 func (s *Scheduler) runTaskWithSemaphore(pt pendingTask) {
 	release, ok := s.slots.acquire(s.stopCtx, pt.task.config.Priority, true)
 	if !ok {

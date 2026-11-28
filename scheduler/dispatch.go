@@ -94,7 +94,7 @@ func (s *Scheduler) tick() {
 	}
 
 	// Skip execution if subsystems are not ready
-	if !s.isReady() {
+	if !s.isReady(false) {
 		s.logger.DebugContext(s.stopCtx, "skipping tick: subsystems not ready")
 		return
 	}
@@ -125,9 +125,7 @@ func (s *Scheduler) tick() {
 			continue
 		}
 
-		// Skip if a dispatch for this task is already queued or running. This
-		// covers the window before the goroutine reaches executeTask, which is
-		// unbounded in static semaphore mode where it blocks on the semaphore.
+		// Skip tasks whose dispatch is already queued or running.
 		if task.dispatched.Load() {
 			continue
 		}

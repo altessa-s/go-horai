@@ -83,11 +83,14 @@ func (s *Scheduler) Register(ctx context.Context, cfg schedtask.Config) error {
 	}
 
 	now := s.opts.clock.Now()
-	if !isOneShot && sched.Next(now).IsZero() {
-		return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+
+	var activation time.Time
+
+	if !isOneShot {
+		activation = sched.Next(now)
 	}
 
-	nextRun := firstRun(cfg, sched, now)
+	nextRun := firstRun(cfg, activation, now)
 
 	nowUnix := now.Unix()
 
@@ -117,7 +120,7 @@ func (s *Scheduler) Register(ctx context.Context, cfg schedtask.Config) error {
 
 	transition.RegisterRevisions(state, nil)
 
-	if err := s.saveRegistered(ctx, state, cfg, now); err != nil {
+	if err := s.saveRegistered(ctx, state, cfg, now, activation); err != nil {
 		return err
 	}
 
@@ -183,7 +186,7 @@ func validateTaskConfig(cfg schedtask.Config) error {
 // firstRun returns the first run of a registered task: a one-shot task's
 // RunAt, or now when it has passed; a periodic task's next scheduled time
 // after now, or now with RunOnStart.
-func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time.Time {
+func firstRun(cfg schedtask.Config, activation, now time.Time) time.Time {
 	if !cfg.RunAt.IsZero() {
 		if cfg.RunAt.Before(now) {
 			return now
@@ -196,7 +199,7 @@ func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time
 		return now
 	}
 
-	return sched.Next(now)
+	return activation
 }
 
 // saveRegistered stores base, the state registered for cfg: it creates the
@@ -205,7 +208,7 @@ func firstRun(cfg schedtask.Config, sched schedule.Schedule, now time.Time) time
 // never overwritten. It retries a lost write up to [MaxUpdateAttempts] times
 // and then returns [horai.ErrConcurrentUpdate].
 func (s *Scheduler) saveRegistered(
-	ctx context.Context, base *horai.TaskState, cfg schedtask.Config, now time.Time,
+	ctx context.Context, base *horai.TaskState, cfg schedtask.Config, now, activation time.Time,
 ) error {
 	for range MaxUpdateAttempts {
 		existing, err := s.storage.GetTask(ctx, cfg.ID)
@@ -214,7 +217,12 @@ func (s *Scheduler) saveRegistered(
 		}
 
 		var saved bool
+
 		if existing == nil {
+			if !base.OneShot && activation.IsZero() {
+				return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+			}
+
 			// Insert-if-absent: another instance may create (and claim) the
 			// task between the read above and this write. Losing that race
 			// falls through to the fenced merge on the next iteration.
@@ -225,6 +233,10 @@ func (s *Scheduler) saveRegistered(
 			// Description is always updated from config (allows changing
 			// description without recreating task)
 			state := s.mergeRegistered(base, existing, cfg, now)
+			if !state.OneShot && (existing.OneShot || state.Schedule != existing.Schedule) && activation.IsZero() {
+				return fmt.Errorf("%w: schedule has no future activation", schedule.ErrInvalid)
+			}
+
 			if saved, err = s.storage.ReplaceTaskIf(ctx, state, horai.FenceOf(existing)); err != nil {
 				return coreerrs.WrapOperation(err, "save task state")
 			}

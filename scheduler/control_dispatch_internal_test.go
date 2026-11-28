@@ -282,7 +282,7 @@ func testControlFinishSchedule(t *testing.T, mode, decision string) {
 func TestControlRequestPriority(t *testing.T) {
 	t.Parallel()
 
-	for _, kind := range []string{"periodic", "one shot", "last activation", "skip one shot", "trigger"} {
+	for _, kind := range []string{"periodic", "one shot", "last activation", "skip one shot"} {
 		for _, twoWorkers := range []bool{false, true} {
 			name := kind
 			if twoWorkers {
@@ -367,11 +367,7 @@ func testControlRequestPriority(t *testing.T, kind string, twoWorkers bool) {
 
 	clock.Advance(time.Second)
 
-	if kind == "trigger" {
-		require.NoError(t, first.Trigger(t.Context(), cfg.ID))
-	} else {
-		go first.tick()
-	}
+	go first.tick()
 
 	<-entered
 	requestControlRun(t, store, cfg.ID)
@@ -417,6 +413,64 @@ func testControlRequestPriority(t *testing.T, kind string, twoWorkers bool) {
 	if kind == "one shot" || kind == "last activation" || kind == "skip one shot" {
 		require.Equal(t, horai.TaskStatusCompleted, state.Status)
 	}
+}
+
+func TestControlTriggerLosesToFinishedRequest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		clock := horaitest.NewClock(time.Now().Truncate(time.Hour).Add(5 * time.Minute))
+		runs := make(chan task.Run, 2)
+		entered, release := make(chan struct{}), make(chan struct{})
+		fault := &horaitest.FaultControlStore{
+			ControlTestStore: store,
+			BeforeReplaceTaskIf: func(_ context.Context, state *horai.TaskState, _ horai.TaskFence) error {
+				if state.RunRequestID != "" {
+					close(entered)
+					<-release
+				}
+
+				return nil
+			},
+		}
+		cfg := task.Config{ID: controlTaskID, Schedule: "@hourly", Func: observeRun(runs, nil)}
+
+		first, second := controlEngine(t, fault, WithClock(clock)), controlEngine(t, store, WithClock(clock))
+		for _, worker := range []*Scheduler{first, second} {
+			require.NoError(t, worker.Register(t.Context(), cfg))
+			require.NoError(t, worker.Start(t.Context()))
+		}
+
+		before := controlState(t, store, cfg.ID)
+
+		result := make(chan error, 1)
+		go func() { result <- first.Trigger(t.Context(), cfg.ID) }()
+
+		synctest.Wait()
+
+		select {
+		case <-entered:
+		default:
+			t.Fatal("Trigger did not attempt to store a request")
+		}
+
+		requestControlRun(t, store, cfg.ID)
+		second.tick()
+		synctest.Wait()
+
+		finished := controlState(t, store, cfg.ID)
+		require.Equal(t, "request", finished.LastRequestID)
+		require.Equal(t, before.NextRunAt, finished.NextRunAt)
+		close(release)
+		require.ErrorIs(t, <-result, horai.ErrTaskAlreadyDispatched)
+
+		first.tick()
+		second.tick()
+		synctest.Wait()
+		require.Len(t, runs, 1)
+		require.Equal(t, finished.LastRequestID, (<-runs).RequestID)
+		require.Len(t, controlHistory(t, store, cfg.ID), 1)
+	})
 }
 
 func TestControlRequestFencesOccurrence(t *testing.T) {

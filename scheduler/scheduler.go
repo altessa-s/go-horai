@@ -63,6 +63,7 @@ type Scheduler struct {
 	// leaderElector provides distributed leader election support.
 	// If set, tasks only execute when this node is the leader.
 	leaderElector horai.LeaderElector
+	leader        atomic.Bool
 
 	// readiness is evaluated at the start of each tick. When non-nil and
 	// returning false, the tick is skipped — the loop keeps running but no
@@ -94,12 +95,8 @@ type registeredTask struct {
 	config schedtask.Config
 	parsed schedule.Schedule
 
-	// dispatched is true from the moment a dispatch goroutine is spawned until
-	// that goroutine returns. It covers the queued-but-not-yet-started window
-	// that running does not: in static semaphore mode a dispatched goroutine
-	// blocks on the semaphore before reaching executeTask, so without this flag
-	// every subsequent tick would spawn another goroutine for the same task and
-	// the blocked set would grow without bound.
+	// dispatched reserves admission and execution for one dispatch, including
+	// the time a local Trigger may spend waiting for a static slot.
 	dispatched atomic.Bool
 
 	// running guards the claim, invocation and result writes.
@@ -235,13 +232,13 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		slog.Duration("tick_interval", s.opts.tickInterval),
 		slog.Duration("stale_task_timeout", s.opts.staleTaskTimeout),
 	}
-	switch {
-	case s.opts.concurrencyLimit != nil:
+	switch slots := s.slots.(type) {
+	case *dynamicSlots:
 		logAttrs = append(logAttrs,
 			slog.String("concurrency_mode", "dynamic"),
-			slog.Int("current_limit", s.opts.concurrencyLimit()),
+			slog.Int("current_limit", slots.sampleLimit()),
 			slog.Int("reserved_high_priority_slots", s.opts.reservedHighPrioritySlots))
-	case s.opts.maxConcurrentTasks > 0:
+	case *staticSlots:
 		logAttrs = append(logAttrs,
 			slog.Int("max_concurrent_tasks", s.opts.maxConcurrentTasks),
 			slog.Int("reserved_high_priority_slots", s.opts.reservedHighPrioritySlots))
@@ -285,6 +282,8 @@ func (s *Scheduler) start(ctx context.Context) error {
 
 	var stopHeartbeat func()
 
+	var refreshHeartbeat chan struct{}
+
 	started := false
 	defer func() {
 		if !started {
@@ -309,7 +308,9 @@ func (s *Scheduler) start(ctx context.Context) error {
 	if s.control != nil {
 		var err error
 
-		stopHeartbeat, err = s.startInstanceHeartbeat(startCtx, s.stopCtx)
+		refreshHeartbeat = make(chan struct{}, 1)
+
+		stopHeartbeat, err = s.startInstanceHeartbeat(startCtx, s.stopCtx, refreshHeartbeat)
 		if err != nil {
 			return coreerrs.WrapOperation(err, "claim scheduler instance")
 		}
@@ -338,6 +339,10 @@ func (s *Scheduler) start(ctx context.Context) error {
 	s.stopHeartbeat = stopHeartbeat
 	s.isRunning.Store(true)
 	s.wg.Go(s.run)
+
+	if refreshHeartbeat != nil {
+		refreshHeartbeat <- struct{}{}
+	}
 
 	started = true
 	s.lifecycle.Unlock()
@@ -399,20 +404,23 @@ func (s *Scheduler) isLeader() bool {
 		return true
 	}
 
-	return s.leaderElector.IsLeader()
+	leader := s.leaderElector.IsLeader()
+	s.leader.Store(leader)
+
+	return leader
 }
 
 // isReady reports whether the scheduler's readiness probe (if configured)
 // returns true. When no [WithReadiness] was provided, isReady always
 // returns true. Safe for concurrent use.
-func (s *Scheduler) isReady() bool {
+func (s *Scheduler) isReady(usePrevious bool) bool {
 	if s.readiness == nil {
 		return true
 	}
 	// Reentrant and concurrent observations use the last completed sample.
 	// A readiness callback may inspect Status without recursively invoking itself.
 	if !s.readinessSampling.CompareAndSwap(false, true) {
-		return s.ready.Load()
+		return usePrevious && s.ready.Load()
 	}
 	defer s.readinessSampling.Store(false)
 
@@ -434,7 +442,7 @@ func (s *Scheduler) Status() Status {
 	running := s.isRunning.Load()
 	count, available, high := s.slots.status()
 
-	return Status{running, s.isLeader(), s.isReady(), count, available, high}
+	return Status{running, s.isLeader(), s.isReady(true), count, available, high}
 }
 func (s *Scheduler) since(t time.Time) time.Duration { return s.opts.clock.Now().Sub(t) }
 func (s *Scheduler) registrationLock(id string) *sync.Mutex {

@@ -9,14 +9,16 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/altessa-s/go-atlas-core/types/nilcheck"
+
 	horai "github.com/altessa-s/go-horai"
 )
 
 // startInstanceHeartbeat publishes the first record before startup reads task
 // state. The returned function joins the writer before deleting its record.
-func (s *Scheduler) startInstanceHeartbeat(startCtx, dispatchCtx context.Context) (func(), error) {
+func (s *Scheduler) startInstanceHeartbeat(startCtx, dispatchCtx context.Context, refresh <-chan struct{}) (func(), error) {
 	started := s.opts.clock.Now()
-	first := s.instanceState(started.Unix(), started, dispatchCtx.Err() == nil)
+	first := s.instanceState(started.Unix(), started)
 
 	claimCtx, claimCancel := s.storageCtx(startCtx)
 	claimed, err := s.control.ClaimInstance(claimCtx, first, started.Unix())
@@ -37,7 +39,7 @@ func (s *Scheduler) startInstanceHeartbeat(startCtx, dispatchCtx context.Context
 	go func() {
 		defer close(done)
 
-		s.heartbeat(ctx, dispatchCtx, started.Unix())
+		s.heartbeat(ctx, started.Unix(), refresh)
 	}()
 
 	return func() {
@@ -54,7 +56,7 @@ func (s *Scheduler) startInstanceHeartbeat(startCtx, dispatchCtx context.Context
 	}, nil
 }
 
-func (s *Scheduler) heartbeat(ctx, dispatchCtx context.Context, startedAt int64) {
+func (s *Scheduler) heartbeat(ctx context.Context, startedAt int64, refresh <-chan struct{}) {
 	ticker := time.NewTicker(s.opts.heartbeatInterval)
 	defer ticker.Stop()
 
@@ -63,26 +65,28 @@ func (s *Scheduler) heartbeat(ctx, dispatchCtx context.Context, startedAt int64)
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			state := s.instanceState(startedAt, s.opts.clock.Now(), dispatchCtx.Err() == nil)
-			opCtx, cancel := s.storageCtx(ctx)
-			err := s.control.PutInstance(opCtx, state)
+		case <-refresh:
+		}
 
-			cancel()
+		state := s.instanceState(startedAt, s.opts.clock.Now())
+		opCtx, cancel := s.storageCtx(ctx)
+		err := s.control.PutInstance(opCtx, state)
 
-			if err != nil && ctx.Err() == nil {
-				s.metrics.StorageError("heartbeat")
-				s.logger.ErrorContext(ctx, "failed to publish scheduler heartbeat", slog.Any("error", err))
-			}
+		cancel()
+
+		if err != nil && ctx.Err() == nil {
+			s.metrics.StorageError("heartbeat")
+			s.logger.ErrorContext(ctx, "failed to publish scheduler heartbeat", slog.Any("error", err))
 		}
 	}
 }
 
-func (s *Scheduler) instanceState(startedAt int64, now time.Time, running bool) *horai.InstanceState {
+func (s *Scheduler) instanceState(startedAt int64, now time.Time) *horai.InstanceState {
 	s.mu.RLock()
 	registered := len(s.tasks)
 	s.mu.RUnlock()
 
-	_, available, high := s.slots.status()
+	_, available, high := s.slots.snapshot()
 	interval := s.opts.heartbeatInterval
 
 	return &horai.InstanceState{
@@ -90,9 +94,9 @@ func (s *Scheduler) instanceState(startedAt int64, now time.Time, running bool) 
 		StartedAt:                  startedAt,
 		HeartbeatAt:                now.Unix(),
 		ExpiresAt:                  now.Add(interval).Add(interval).Add(interval).Unix(),
-		Running:                    running,
-		Leader:                     s.isLeader(),
-		Ready:                      s.isReady(),
+		Running:                    s.isRunning.Load(),
+		Leader:                     nilcheck.IsNil(s.leaderElector) || s.leader.Load(),
+		Ready:                      s.readiness == nil || s.ready.Load(),
 		ExecutingTasks:             s.invocations.Load(),
 		AvailableSlots:             int32(available),
 		AvailableHighPrioritySlots: int32(high),

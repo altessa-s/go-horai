@@ -25,11 +25,16 @@ import (
 type instanceProbeStore struct {
 	storagetest.ControlTestStore
 	taskReads      atomic.Int32
+	beforeTasks    func()
 	beforeRecovery func()
 }
 
 func (s *instanceProbeStore) Tasks(ctx context.Context) iter.Seq2[*horai.TaskState, error] {
 	s.taskReads.Add(1)
+
+	if s.beforeTasks != nil {
+		s.beforeTasks()
+	}
 
 	return s.ControlTestStore.Tasks(ctx)
 }
@@ -95,6 +100,8 @@ func TestControlInstanceIDClaim(t *testing.T) {
 		require.Equal(t, 1, got)
 		require.EqualValues(t, 2, probe.taskReads.Load())
 
+		synctest.Wait()
+
 		state := singleControlInstance(t, store)
 		require.Equal(t, "shared", state.ID)
 		require.Equal(t, clock.Now().Unix(), state.StartedAt)
@@ -157,18 +164,21 @@ func TestControlHeartbeatIndependentOfDispatch(t *testing.T) {
 			},
 		}
 
-		metrics := &horaitest.Metrics{}
 		s := controlEngine(t, fault, WithTickInterval(time.Second), WithHeartbeatInterval(time.Second),
-			WithStaleTaskTimeout(3*time.Second), WithMetrics(metrics))
+			WithStaleTaskTimeout(3*time.Second))
 		require.NoError(t, s.Start(t.Context()))
-
-		first := singleControlInstance(t, store)
 
 		<-put
 
-		time.Sleep(time.Second)
-		synctest.Wait()
-		require.Contains(t, metrics.Events(), horaitest.Event{Kind: "tick"})
+		first := singleControlInstance(t, store)
+
+		ran := make(chan struct{})
+
+		require.NoError(t, s.Register(t.Context(), task.Config{
+			ID: controlTaskID, Schedule: "@every 1h", RunOnStart: true,
+			Func: func(context.Context) error { close(ran); return nil },
+		}))
+		<-ran
 		require.Equal(t, first.HeartbeatAt, singleControlInstance(t, store).HeartbeatAt)
 
 		close(releasePut)
@@ -207,6 +217,9 @@ func TestControlHeartbeatDrainsAfterEarlyStop(t *testing.T) {
 		}))
 		require.NoError(t, s.Start(t.Context()))
 		require.NoError(t, s.Trigger(t.Context(), controlTaskID))
+		requestID := controlState(t, store, controlTaskID).RunRequestID
+		require.NotEmpty(t, requestID)
+		s.tick()
 		<-invoked
 
 		time.Sleep(time.Second)
@@ -248,9 +261,117 @@ func TestControlHeartbeatDrainsAfterEarlyStop(t *testing.T) {
 		entries := controlHistory(t, store, controlTaskID)
 		require.Len(t, entries, 1)
 		require.Equal(t, task.RunTriggerManual, entries[0].Trigger)
-		require.Empty(t, entries[0].RequestID)
+		require.Equal(t, requestID, entries[0].RequestID)
 
 		require.NoError(t, replacement.Start(t.Context()))
+	})
+}
+
+func TestControlHeartbeatPublishesRunningAfterStartup(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		loading, release := make(chan struct{}), make(chan struct{})
+		probe := &instanceProbeStore{ControlTestStore: store, beforeTasks: func() {
+			close(loading)
+			<-release
+		}}
+		s := controlEngine(t, probe)
+
+		started := make(chan error, 1)
+		go func() { started <- s.Start(t.Context()) }()
+
+		<-loading
+		require.False(t, s.Status().Running)
+		require.False(t, singleControlInstance(t, store).Running)
+
+		close(release)
+		require.NoError(t, <-started)
+		synctest.Wait()
+		require.True(t, s.Status().Running)
+		require.True(t, singleControlInstance(t, store).Running)
+	})
+}
+
+func TestControlConcurrencyCallbackCanStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+
+		var s *Scheduler
+
+		stopOnSample := false
+		s = controlEngine(t, store, WithHeartbeatInterval(time.Second), WithConcurrencyLimit(func() int {
+			if stopOnSample {
+				require.NoError(t, s.Stop(context.Background()))
+			}
+
+			return 1
+		}))
+		require.NoError(t, s.Start(t.Context()))
+		synctest.Wait()
+
+		stopOnSample = true
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, singleControlInstance(t, store).Running)
+		require.EqualValues(t, 1, singleControlInstance(t, store).AvailableSlots)
+
+		s.Status()
+		require.Empty(t, controlInstances(t, store))
+	})
+}
+
+func TestControlHeartbeatReportsReadinessWithoutSampling(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := controlMemory(t)
+		entered, release := make(chan struct{}, 1), make(chan struct{})
+
+		var ready atomic.Bool
+
+		ready.Store(true)
+
+		s := controlEngine(t, store, WithTickInterval(4*time.Second), WithHeartbeatInterval(time.Second), WithReadiness(func() bool {
+			if ready.Load() {
+				return true
+			}
+
+			entered <- struct{}{}
+
+			<-release
+
+			return false
+		}))
+		require.NoError(t, s.Start(t.Context()))
+		synctest.Wait()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.True(t, singleControlInstance(t, store).Ready)
+
+		ready.Store(false)
+
+		runs := make(chan task.Run, 1)
+		require.NoError(t, s.Register(t.Context(), task.Config{
+			ID: controlTaskID, Schedule: "@every 1h", RunOnStart: true, Func: observeRun(runs, nil),
+		}))
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Empty(t, entered)
+
+		<-entered
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, singleControlInstance(t, store).Ready)
+		require.Empty(t, runs)
+
+		close(release)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.False(t, singleControlInstance(t, store).Ready)
+		require.Empty(t, runs)
 	})
 }
 
