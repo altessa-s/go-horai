@@ -23,28 +23,32 @@ import (
 	sqldialect "github.com/altessa-s/go-horai/storage/sqldb/internal/dialect"
 )
 
-// taskColumns is the column list of the tasks table in scan order.
-const taskColumns = "id, description, status, priority, schedule, last_run_at, next_run_at, last_run_id, run_started_at, " +
-	"run_lease_until, run_lease_id, run_at, failures, skip_next_run, disable_history, unmanaged, one_shot, meta, created_at, updated_at, revision"
+const taskBaseColumns = "id, description, status, priority, schedule, last_run_at, next_run_at, last_run_id, run_started_at, " +
+	"run_lease_until, run_lease_id, run_at, failures, skip_next_run, disable_history, unmanaged, one_shot, meta, created_at, updated_at, "
+const taskControlTail = ", schedule_revision, declared_schedule, schedule_overridden, last_error, " +
+	"run_request_id, run_requested_at, last_request_id, revision"
+
+// taskColumns and taskReadColumns use the same order for writes and scans.
+const taskColumns = taskBaseColumns + "config_revision" + taskControlTail
+const taskReadColumns = taskBaseColumns + "GREATEST(config_revision, 1)" + taskControlTail
 
 // historyColumns is the column list of the history table in scan order.
-const historyColumns = "id, task_id, run_id, error, started_at, ended_at, duration_ms, success"
+const historyColumns = "id, task_id, run_id, error, started_at, ended_at, duration_ms, success, run_trigger, run_request_id"
 
-// Store implements [horai.Store] on a SQL database through the
+// Store implements [horai.Store] and [horai.ControlStore] on a SQL database through the
 // standard database/sql package. The caller owns the *sql.DB and chooses the
 // driver; the storage only needs the matching [Dialect].
 //
-// Every write that the contract requires to be atomic — revision increments,
-// CreateTask, ClaimRun, RenewRun, FinishRun, ReplaceTaskIf — is a single
-// statement, conditional where the contract fences it, so the database row lock
-// serializes concurrent writers. Methods are safe for concurrent use.
+// Task mutations use single statements and conditional writes enforce the run
+// and revision fences. Methods are safe for concurrent use.
 type Store struct {
 	db      *sql.DB
 	dialect dialect
 
-	tasksTable, historyTable string // quoted
-	tasksName, historyName   string // unqualified, for index names
-	tasksSchema              string // schema qualifier of the tasks table, if any
+	tasksTable, historyTable, instancesTable string // quoted
+	tasksName, historyName                   string // unqualified, for index names
+	tasksSchema, historySchema               string // schema qualifiers, if any
+	instancesName                            string // unqualified, for the advisory lock
 
 	stmts statements
 
@@ -55,11 +59,18 @@ type Store struct {
 type statements struct {
 	getTask, createTask, replaceTask           string
 	claim, renew, finish                       string
+	requestedRuns, claimRequestedRun           string
+	instance, instances, claimInstance         string
+	insertInstance, putInstance                string
+	deleteInstance, deleteExpiredInstances     string
 	deleteHistory, deleteTask, tasks, dueTasks string
 	addHistory, history, cleanupHistory        string
 }
 
-var _ horai.Store = (*Store)(nil)
+var (
+	_ horai.Store        = (*Store)(nil)
+	_ horai.ControlStore = (*Store)(nil)
+)
 
 // New creates a [Store] over db for the given dialect. It performs no I/O;
 // call [Store.EnsureSchema] once at startup to create the tables, or apply
@@ -97,9 +108,15 @@ func New(db *sql.DB, d Dialect, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("historyTable: %w: %v", ErrInvalidTableName, err)
 	}
 
+	if s.instancesTable, err = dl.Table(o.instancesTable); err != nil {
+		return nil, fmt.Errorf("instancesTable: %w: %v", ErrInvalidTableName, err)
+	}
+
+	s.instancesName = sqldialect.Unqualified(o.instancesTable)
 	s.tasksName = sqldialect.Unqualified(o.tasksTable)
 	s.tasksSchema = sqldialect.Qualifier(o.tasksTable)
 	s.historyName = sqldialect.Unqualified(o.historyTable)
+	s.historySchema = sqldialect.Qualifier(o.historyTable)
 	s.stmts = s.buildStatements()
 	s.taskFilter, s.historyFilter = s.filterSources()
 
@@ -143,43 +160,55 @@ func (s *Store) buildStatements() statements {
 	running := strconv.Itoa(int(horai.TaskStatusRunning))
 	completed := strconv.Itoa(int(horai.TaskStatusCompleted))
 	active := strconv.Itoa(int(horai.TaskStatusActive))
+	paused := strconv.Itoa(int(horai.TaskStatusPaused))
 
 	// claimSet stamps the run and its first lease. The claimable predicate:
 	// active and no unfinished run (run_started_at = 0), optionally fenced on
 	// the occurrence (next_run_at and run_at).
-	const claimSet = " SET status = ?, run_started_at = ?, last_run_id = ?, run_lease_until = ?, run_lease_id = ?, updated_at = ?," +
-		" revision = revision + 1 WHERE id = ? AND status = ? AND run_started_at = 0"
+	const claimSet = ", run_started_at = ?, last_run_id = ?, run_lease_until = ?, run_lease_id = ?, updated_at = ?, revision = revision + 1"
 	// owned is the ownership predicate shared by RenewRun and FinishRun.
 	const owned = " WHERE id = ? AND last_run_id = ? AND run_started_at <> 0"
 	// executed: a one-shot task still registered for the occurrence the run
 	// executed (re-registration may have moved it to another run_at meanwhile).
 	const executed = "(one_shot AND run_at = ?)"
 
-	return statements{
-		getTask:    b("SELECT "+taskColumns+" FROM "+t+" WHERE id = ?", 1),
+	const sameSchedule = "schedule = ? AND schedule_revision = ?"
+
+	stmts := statements{
+		getTask:    b("SELECT "+taskReadColumns+" FROM "+t+" WHERE id = ?", 1),
 		createTask: b(create, 1),
 		replaceTask: b("UPDATE "+t+" SET "+replaceSet+", revision = ?"+
 			" WHERE id = ? AND status = ? AND next_run_at = ? AND last_run_id = ? AND run_started_at = ? AND revision = ?", 1),
-		claim: b("UPDATE "+t+claimSet+" AND next_run_at = ? AND run_at = ?", 1),
+		claim: b("UPDATE "+t+" SET status = ?"+claimSet+
+			" WHERE id = ? AND status = ? AND run_started_at = 0 AND run_request_id = '' AND next_run_at = ? AND run_at = ?", 1),
+		requestedRuns: "SELECT " + taskReadColumns + " FROM " + t + " WHERE run_request_id <> '' AND run_started_at = 0 ORDER BY id",
+		claimRequestedRun: b("UPDATE "+t+" SET status = CASE WHEN status = "+active+" THEN "+running+" ELSE status END"+claimSet+
+			" WHERE id = ? AND run_request_id = ? AND run_request_id <> '' AND run_started_at = 0"+
+			" AND status IN ("+active+", "+paused+") AND one_shot = ? AND run_at = ?", 1),
 		renew: b("UPDATE "+t+" SET run_lease_until = ?, run_lease_id = ?, revision = revision + 1"+owned, 1),
 		// MySQL applies SET assignments left to right and later ones see the
-		// new values. No expression here reads a column assigned before it, so
-		// both dialects evaluate every expression against the old row.
+		// new values. Copy the request ID before clearing it.
 		finish: b("UPDATE "+t+" SET"+
-			" next_run_at = CASE WHEN "+executed+" THEN 0 WHEN one_shot THEN next_run_at WHEN schedule = ? THEN ? ELSE next_run_at END,"+
-			" status = CASE WHEN ("+executed+" OR (NOT one_shot AND schedule = ? AND ? = 0)) THEN "+completed+
+			" next_run_at = CASE WHEN "+executed+" THEN 0 WHEN one_shot THEN next_run_at WHEN "+sameSchedule+" THEN ? ELSE next_run_at END,"+
+			" status = CASE WHEN ("+executed+" OR (NOT one_shot AND "+sameSchedule+" AND ?)) THEN "+completed+
 			" WHEN status = "+running+" THEN "+active+" ELSE status END,"+
 			" last_run_at = ?, updated_at = ?, run_started_at = 0, run_lease_until = 0, run_lease_id = '',"+
-			" failures = CASE WHEN ? THEN 0 ELSE failures + 1 END,"+
+			" failures = CASE WHEN ? THEN 0 ELSE failures + 1 END, last_error = ?,"+
+			" last_request_id = CASE WHEN run_request_id <> '' THEN run_request_id ELSE last_request_id END,"+
+			" run_request_id = '', run_requested_at = 0,"+
 			" revision = revision + 1"+owned, 1),
 		deleteHistory:  b("DELETE FROM "+h+" WHERE task_id = ?", 1),
 		deleteTask:     b("DELETE FROM "+t+" WHERE id = ?", 1),
-		tasks:          "SELECT " + taskColumns + " FROM " + t + " ORDER BY id",
-		dueTasks:       b("SELECT "+taskColumns+" FROM "+t+" WHERE status = ? AND next_run_at <= ? ORDER BY id", 1),
-		addHistory:     b("INSERT INTO "+h+" ("+historyColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 1),
+		tasks:          "SELECT " + taskReadColumns + " FROM " + t + " ORDER BY id",
+		dueTasks:       b("SELECT "+taskReadColumns+" FROM "+t+" WHERE status = ? AND next_run_at <= ? ORDER BY id", 1),
+		addHistory:     b("INSERT INTO "+h+" ("+historyColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 1),
 		history:        b("SELECT "+historyColumns+" FROM "+h+" WHERE task_id = ? ORDER BY started_at DESC, id DESC", 1),
 		cleanupHistory: b("DELETE FROM "+h+" WHERE ended_at < ?", 1),
 	}
+
+	s.buildInstanceStatements(&stmts)
+
+	return stmts
 }
 
 // mutableTaskColumns lists every task column except the key and the revision.
@@ -237,10 +266,8 @@ func (s *Store) CreateTask(ctx context.Context, state *horai.TaskState) (bool, e
 }
 
 // ClaimRun transitions the task from active to running while it is claimable —
-// no unfinished run and the claimed occurrence (next_run_at and run_at) still
-// stored — in one conditional
-// UPDATE that also stores the run's first lease; the caller won iff a row was
-// updated.
+// no accepted request or unfinished run, and the claimed occurrence
+// (next_run_at and run_at) still stored. It also stores the first run lease.
 func (s *Store) ClaimRun(ctx context.Context, id string, claim horai.RunClaim) (bool, error) {
 	if err := claim.Validate(); err != nil {
 		return false, err
@@ -275,17 +302,16 @@ func (s *Store) FinishRun(ctx context.Context, id, runID string, result horai.Ru
 	}
 
 	return s.affected(ctx, "finish scheduler run", s.stmts.finish,
-		result.RunAt, result.Schedule, result.NextRunAt,
-		result.RunAt, result.Schedule, result.NextRunAt,
+		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt,
+		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt == 0,
 		result.StartedAt, result.EndedAt,
-		result.Success,
+		result.Success, result.Error,
 		id, runID,
 	)
 }
 
 // affected runs a conditional write and reports whether it updated one row.
-// Every conditional write here changes the revision column, so a matched row
-// is always a changed row — also under MySQL's changed-rows semantics.
+// Task mutations increment revision, so MySQL counts a matched task as changed.
 func (s *Store) affected(ctx context.Context, op, query string, args ...any) (bool, error) {
 	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -334,12 +360,12 @@ func (s *Store) DueTasks(ctx context.Context, now int64) iter.Seq2[*horai.TaskSt
 
 // AddHistory inserts one history entry.
 func (s *Store) AddHistory(ctx context.Context, h *horai.TaskHistory) error {
-	if err := checkLength(MaxIDLength, h.ID, h.TaskID, h.RunID); err != nil {
+	if err := checkLength(MaxIDLength, h.ID, h.TaskID, h.RunID, h.RequestID); err != nil {
 		return err
 	}
 
 	if _, err := s.db.ExecContext(ctx, s.stmts.addHistory,
-		h.ID, h.TaskID, h.RunID, h.Error, h.StartedAt, h.EndedAt, h.DurationMs, h.Success); err != nil {
+		h.ID, h.TaskID, h.RunID, h.Error, h.StartedAt, h.EndedAt, h.DurationMs, h.Success, int32(h.Trigger), h.RequestID); err != nil {
 		return coreerrs.WrapOperation(err, "add scheduler history")
 	}
 
@@ -384,7 +410,7 @@ func (s *Store) ListTasks(ctx context.Context, pg horai.TaskPage, f query.Expr) 
 		args = append(args, pg.AfterID)
 	}
 
-	query := "SELECT " + taskColumns + " FROM " + from + " WHERE " + where +
+	query := "SELECT " + taskReadColumns + " FROM " + from + " WHERE " + where +
 		s.dialect.Bind(own+" ORDER BY id LIMIT ?", next)
 
 	return collect(queryIter(ctx, s.db, query, append(args, pg.Limit+1), scanTask))
@@ -436,11 +462,11 @@ func (s *Store) filterSources() (filterSource, filterSource) { return filterSour
 
 // checkTask rejects a task whose ID-like fields exceed their columns.
 func checkTask(state *horai.TaskState) error {
-	if err := checkLength(MaxIDLength, state.ID, state.LastRunID, state.RunLeaseID); err != nil {
+	if err := checkLength(MaxIDLength, state.ID, state.LastRunID, state.RunLeaseID, state.RunRequestID, state.LastRequestID); err != nil {
 		return err
 	}
 
-	return checkLength(MaxScheduleLength, state.Schedule)
+	return checkLength(MaxScheduleLength, state.Schedule, state.DeclaredSchedule)
 }
 
 // checkLength reports [ErrValueTooLong] when any value has more than limit
@@ -472,6 +498,8 @@ func taskArgs(state *horai.TaskState) ([]any, error) {
 		state.RunLeaseUntil, state.RunLeaseID, state.RunAt, state.Failures,
 		state.SkipNextRun, state.DisableHistory, state.Unmanaged, state.OneShot,
 		string(meta), state.CreatedAt, state.UpdatedAt,
+		max(state.ConfigRevision, 1), state.ScheduleRevision, state.DeclaredSchedule, state.ScheduleOverridden,
+		state.LastError, state.RunRequestID, state.RunRequestedAt, state.LastRequestID,
 	}, nil
 }
 
@@ -488,7 +516,9 @@ func scanTask(r rowScanner) (*horai.TaskState, error) {
 	)
 	if err := r.Scan(&t.ID, &t.Description, &status, &priority, &t.Schedule, &t.LastRunAt, &t.NextRunAt, &t.LastRunID,
 		&t.RunStartedAt, &t.RunLeaseUntil, &t.RunLeaseID, &t.RunAt, &t.Failures, &t.SkipNextRun, &t.DisableHistory,
-		&t.Unmanaged, &t.OneShot, &meta, &t.CreatedAt, &t.UpdatedAt, &t.Revision); err != nil {
+		&t.Unmanaged, &t.OneShot, &meta, &t.CreatedAt, &t.UpdatedAt,
+		&t.ConfigRevision, &t.ScheduleRevision, &t.DeclaredSchedule, &t.ScheduleOverridden,
+		&t.LastError, &t.RunRequestID, &t.RunRequestedAt, &t.LastRequestID, &t.Revision); err != nil {
 		return nil, err
 	}
 
@@ -506,7 +536,7 @@ func scanTask(r rowScanner) (*horai.TaskState, error) {
 
 func scanHistory(r rowScanner) (*horai.TaskHistory, error) {
 	var h horai.TaskHistory
-	if err := r.Scan(&h.ID, &h.TaskID, &h.RunID, &h.Error, &h.StartedAt, &h.EndedAt, &h.DurationMs, &h.Success); err != nil {
+	if err := r.Scan(&h.ID, &h.TaskID, &h.RunID, &h.Error, &h.StartedAt, &h.EndedAt, &h.DurationMs, &h.Success, &h.Trigger, &h.RequestID); err != nil {
 		return nil, err
 	}
 
@@ -559,7 +589,7 @@ func collect[T any](seq iter.Seq2[*T, error]) ([]*T, error) {
 
 // UnfinishedRuns selects unfinished executions through the run-start index, independent of status.
 func (s *Store) UnfinishedRuns(ctx context.Context) iter.Seq2[*horai.TaskState, error] {
-	return queryIter(ctx, s.db, "SELECT "+taskColumns+" FROM "+s.tasksTable+" WHERE run_started_at <> 0 ORDER BY id", nil, scanTask)
+	return queryIter(ctx, s.db, "SELECT "+taskReadColumns+" FROM "+s.tasksTable+" WHERE run_started_at <> 0 ORDER BY id", nil, scanTask)
 }
 
 // DeleteHistory removes every history entry of one task.

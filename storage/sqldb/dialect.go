@@ -31,7 +31,7 @@ var (
 	// exceeds 63 characters.
 	ErrInvalidTableName = errors.New("sqldb: invalid table name")
 	// ErrValueTooLong is returned by writes whose ID-like value exceeds its
-	// column: task, history and run IDs hold at most [MaxIDLength] characters,
+	// column: task, history, run, request and instance IDs hold at most [MaxIDLength] characters,
 	// a schedule at most [MaxScheduleLength]. Rejecting them up front matters
 	// because PostgreSQL silently trims excess trailing spaces, which would
 	// make "id" and "id " (past the limit) the same row.
@@ -40,7 +40,7 @@ var (
 
 // Column limits for ID-like values, in characters.
 const (
-	// MaxIDLength bounds task, history and run IDs.
+	// MaxIDLength bounds task, history, run, request and instance IDs.
 	MaxIDLength = 255
 	// MaxScheduleLength bounds a task's schedule expression.
 	MaxScheduleLength = 1024

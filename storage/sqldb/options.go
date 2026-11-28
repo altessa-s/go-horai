@@ -15,9 +15,14 @@ const (
 	// DefaultHistoryTable is the table holding [horai.TaskHistory] rows
 	// when no override is provided via [WithHistoryTable].
 	DefaultHistoryTable = "scheduler_history"
+
+	// DefaultInstancesTable is the table holding scheduler instance status
+	// when no override is provided via [WithInstancesTable].
+	DefaultInstancesTable = "scheduler_instances"
 )
 
 type options struct {
-	tasksTable   string `optgen:"default=DefaultTasksTable"`
-	historyTable string `optgen:"default=DefaultHistoryTable"`
+	tasksTable     string `optgen:"default=DefaultTasksTable"`
+	historyTable   string `optgen:"default=DefaultHistoryTable"`
+	instancesTable string `optgen:"default=DefaultInstancesTable"`
 }

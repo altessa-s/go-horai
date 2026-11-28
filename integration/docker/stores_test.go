@@ -193,28 +193,21 @@ func TestSQL(t *testing.T) {
 
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			require.Eventually(t, func() bool { return db.PingContext(t.Context()) == nil }, time.Minute, 100*time.Millisecond)
-			factory := func(t testing.TB) horai.Store {
+			factory := func(t testing.TB) storagetest.ControlTestStore {
 				t.Helper()
 
-				prefix := namespace()
-				s, err := sqldb.New(db, dialect, sqldb.WithTasksTable(prefix+"_tasks"), sqldb.WithHistoryTable(prefix+"_history"))
-				require.NoError(t, err)
+				s := sqlStore(t, db, dialect, namespace())
 				require.NoError(t, s.EnsureSchema(t.Context()))
 				require.NoError(t, s.EnsureSchema(t.Context()))
 
 				return s
 			}
-			storagetest.Run(t, factory)
+			storagetest.Run(t, func(t testing.TB) horai.Store { return factory(t) })
+			t.Run("control", func(t *testing.T) { storagetest.RunControl(t, factory) })
 			t.Run("ownership", func(t *testing.T) { endToEnd(t, factory(t)) })
-			t.Run("crash_recovery", func(t *testing.T) {
-				kind := "mysql"
-				if dialect == sqldb.Postgres {
-					kind = "postgres"
-				}
-
-				crashRecovery(t, kind, dsn)
-				schemaUpgrade(t, db, kind, dsn)
-			})
+			t.Run("crash_recovery", func(t *testing.T) { crashRecovery(t, string(dialect), dsn) })
+			t.Run("schema_upgrade", func(t *testing.T) { schemaUpgrade(t, db, dialect, dsn) })
+			t.Run("old_writer", func(t *testing.T) { oldWriter(t, db, dialect) })
 		})
 	}
 }

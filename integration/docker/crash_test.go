@@ -78,8 +78,7 @@ func openStore(t testing.TB, kind, addr, ns string) horai.Store {
 
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 
-		s, err := sqldb.New(db, dialect, sqldb.WithTasksTable(ns+"_tasks"), sqldb.WithHistoryTable(ns+"_history"))
-		require.NoError(t, err)
+		s := sqlStore(t, db, dialect, ns)
 		require.NoError(t, s.EnsureSchema(t.Context()))
 
 		return s
@@ -167,67 +166,4 @@ func crashRecovery(t *testing.T, kind, addr string) {
 	time.Sleep(time.Second)
 	require.NoError(t, restarted.Stop(t.Context()))
 	require.Equal(t, int32(1), calls.Load())
-}
-
-func TestSchemaWorker(t *testing.T) {
-	kind := os.Getenv("HORAI_SCHEMA_KIND")
-	if kind == "" {
-		return
-	}
-
-	_ = openStore(t, kind, os.Getenv("HORAI_SCHEMA_ADDR"), os.Getenv("HORAI_SCHEMA_NS"))
-}
-func schemaUpgrade(t *testing.T, db *sql.DB, kind, addr string) {
-	t.Helper()
-
-	ns := namespace()
-	st := openStore(t, kind, addr, ns)
-	ok, err := st.CreateTask(t.Context(), &horai.TaskState{ID: "preserved", Status: horai.TaskStatusActive})
-	require.NoError(t, err)
-	require.True(t, ok)
-
-	indexName := ns + "_tasks_unfinished_idx"
-
-	drop := "DROP INDEX " + indexName
-	if kind == "mysql" {
-		drop += " ON " + ns + "_tasks"
-	}
-
-	_, err = db.ExecContext(t.Context(), drop)
-	require.NoError(t, err)
-
-	for _, column := range []string{"run_lease_until", "run_lease_id", "run_at"} {
-		_, err := db.ExecContext(t.Context(), "ALTER TABLE "+ns+"_tasks DROP COLUMN "+column)
-		require.NoError(t, err)
-	}
-
-	binary, err := os.Executable()
-	require.NoError(t, err)
-
-	commands := make([]*exec.Cmd, 2)
-	for i := range commands {
-		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestSchemaWorker$", "-test.timeout=60s")
-
-		cmd.Env = append(os.Environ(), "HORAI_SCHEMA_KIND="+kind, "HORAI_SCHEMA_ADDR="+addr, "HORAI_SCHEMA_NS="+ns)
-		require.NoError(t, cmd.Start())
-		commands[i] = cmd
-	}
-
-	for _, cmd := range commands {
-		require.NoError(t, cmd.Wait())
-	}
-
-	got, err := st.GetTask(t.Context(), "preserved")
-	require.NoError(t, err)
-	require.NotNil(t, got)
-
-	var indexes int
-	if kind == "mysql" {
-		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?", ns+"_tasks", indexName).Scan(&indexes))
-	} else {
-		require.NoError(t, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1 AND indexname = $2", ns+"_tasks", indexName).Scan(&indexes))
-	}
-
-	require.Equal(t, 1, indexes)
-	require.Zero(t, got.RunLeaseUntil)
 }
