@@ -6,15 +6,20 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
 	"iter"
 	"time"
 
+	"github.com/altessa-s/go-horai/internal/transition"
+
 	horai "github.com/altessa-s/go-horai"
+	schedtask "github.com/altessa-s/go-horai/task"
 )
 
 // MaxUpdateAttempts bounds the optimistic read-modify-write loop of the task
 // management methods before they give up with [horai.ErrConcurrentUpdate].
-const MaxUpdateAttempts = 10
+const MaxUpdateAttempts = transition.MaxUpdateAttempts
 
 // updateTask applies mutate to the current state of task id and writes the
 // result with [horai.Store.ReplaceTaskIf] fenced on the state it read, re-reading
@@ -54,7 +59,7 @@ func (s *Scheduler) updateTask(ctx context.Context, id string, mutate func(*hora
 }
 
 // Pause transitions a task to [horai.TaskStatusPaused], preventing future
-// executions until [Scheduler.Resume] is called. A currently running
+// scheduled executions until [Scheduler.Resume] is called. A currently running
 // execution will complete normally.
 //
 // Returns [horai.ErrTaskNotFound] if no task with the given ID exists in storage,
@@ -70,8 +75,7 @@ func (s *Scheduler) Pause(ctx context.Context, id string) error {
 			return horai.ErrTaskUnmanaged
 		}
 
-		state.Status = horai.TaskStatusPaused
-		state.UpdatedAt = s.opts.clock.Now().Unix()
+		transition.Pause(state, s.opts.clock.Now())
 
 		return nil
 	})
@@ -96,24 +100,14 @@ func (s *Scheduler) Resume(ctx context.Context, id string) error {
 
 		now := s.opts.clock.Now()
 
-		state.Status = horai.TaskStatusActive
-		if state.OneShot {
-			// One-shot: keep existing NextRunAt or set to now if already past
-			if state.NextRunAt < now.Unix() {
-				state.NextRunAt = now.Unix()
-			}
-		} else {
-			s.advanceSchedule(ctx, now, state)
-		}
-
-		state.UpdatedAt = now.Unix()
+		transition.Activate(state, now, func() time.Time { return s.calculateNextRun(ctx, now, state) })
 
 		return nil
 	})
 }
 
 // Disable transitions a task to [horai.TaskStatusDisabled], preventing both
-// scheduled and manual execution (via [Scheduler.Trigger]). Use
+// scheduled and manual execution and discarding any unclaimed run request. Use
 // [Scheduler.Enable] to re-activate. Unlike [Scheduler.Pause],
 // disabling is allowed in any status except [horai.TaskStatusCompleted]: a completed
 // task is terminal, and disabling then enabling it must not run it
@@ -132,8 +126,7 @@ func (s *Scheduler) Disable(ctx context.Context, id string) error {
 			return horai.ErrTaskUnmanaged
 		}
 
-		state.Status = horai.TaskStatusDisabled
-		state.UpdatedAt = s.opts.clock.Now().Unix()
+		transition.Disable(state, s.opts.clock.Now())
 
 		return nil
 	})
@@ -158,17 +151,7 @@ func (s *Scheduler) Enable(ctx context.Context, id string) error {
 
 		now := s.opts.clock.Now()
 
-		state.Status = horai.TaskStatusActive
-		if state.OneShot {
-			// One-shot: keep existing NextRunAt or set to now if already past
-			if state.NextRunAt < now.Unix() {
-				state.NextRunAt = now.Unix()
-			}
-		} else {
-			s.advanceSchedule(ctx, now, state)
-		}
-
-		state.UpdatedAt = now.Unix()
+		transition.Activate(state, now, func() time.Time { return s.calculateNextRun(ctx, now, state) })
 
 		return nil
 	})
@@ -183,8 +166,7 @@ func (s *Scheduler) Enable(ctx context.Context, id string) error {
 // Returns [horai.ErrTaskNotFound] if no task with the given ID exists in storage.
 func (s *Scheduler) SkipNextRun(ctx context.Context, id string) error {
 	return s.updateTask(ctx, id, func(state *horai.TaskState) error {
-		state.SkipNextRun = true
-		state.UpdatedAt = s.opts.clock.Now().Unix()
+		transition.SkipNextRun(state, s.opts.clock.Now())
 
 		return nil
 	})
@@ -224,24 +206,24 @@ func (s *Scheduler) History(ctx context.Context, id string) iter.Seq2[*horai.Tas
 }
 
 // Trigger manually triggers immediate execution of a task in a background
-// goroutine. The task's regular schedule is not affected; it will still fire at
-// its next scheduled time. The triggered execution respects concurrency limits
-// and priority-based slot allocation. Dynamic admission returns
-// [horai.ErrConcurrencyLimit] immediately when capacity is unavailable.
-// Critical tasks bypass concurrency limits.
+// goroutine when the store lacks [horai.ControlStore]. Dynamic admission then
+// returns [horai.ErrConcurrencyLimit] immediately when capacity is unavailable.
+// With a control store, Trigger records a run request for an eligible tick to
+// claim. The tick applies leadership, readiness and priority-based slot admission.
 //
 // Returns [horai.ErrTaskNotRegistered] if the task ID is not in the in-memory map,
 // [horai.ErrTaskNotFound] if the task state does not exist in [horai.Store],
 // [horai.ErrTaskCompleted] if the task is a completed task,
-// [horai.ErrTaskDisabled] if the task's status is [horai.TaskStatusDisabled], or
-// [horai.ErrTaskAlreadyDispatched] if a dispatch for this task is already queued or
-// running.
+// [horai.ErrTaskDisabled] or [horai.ErrTaskPaused] if the task has that status,
+// or [horai.ErrTaskAlreadyDispatched] if the task already has a local dispatch,
+// a stored request or an unfinished run. Control-store state refusals also
+// match [horai.ErrInvalidTransition], including [horai.ErrTaskUnmanaged].
 func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 	if !s.isRunning.Load() {
 		return horai.ErrNotReady
 	}
 
-	if !s.isReady() {
+	if !s.isReady(true) {
 		return horai.ErrNotReady
 	}
 
@@ -255,6 +237,10 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 
 	opCtx, cancel := s.storageCtx(ctx)
 	defer cancel()
+
+	if s.control != nil {
+		return s.triggerRequest(opCtx, id, task)
+	}
 
 	state, err := s.storage.GetTask(opCtx, id)
 	if err != nil {
@@ -271,6 +257,10 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 
 	if state.Status == horai.TaskStatusDisabled {
 		return horai.ErrTaskDisabled
+	}
+
+	if state.Status == horai.TaskStatusPaused {
+		return horai.ErrTaskPaused
 	}
 
 	// Execute in background. A manual trigger takes the same single dispatch
@@ -306,18 +296,60 @@ func (s *Scheduler) Trigger(ctx context.Context, id string) error {
 		return horai.ErrNotReady
 	}
 
+	pt := pendingTask{task: task, state: state, trigger: schedtask.RunTriggerManual}
+
 	if release != nil {
-		s.wg.Go(func() { defer task.release(); defer release(); s.executeTask(s.stopCtx, task, state) })
+		s.wg.Go(func() { defer task.release(); defer release(); s.executeTask(s.stopCtx, pt) })
 		return nil
 	}
 
 	s.wg.Go(func() {
 		defer task.release()
 
-		s.runTaskWithSemaphore(task, state)
+		s.runTaskWithSemaphore(pt)
 	})
 
 	return nil
+}
+
+func (s *Scheduler) triggerRequest(ctx context.Context, id string, task *registeredTask) error {
+	requestID := rand.Text()
+
+	var lastRequestID *string
+
+	return s.updateTask(ctx, id, func(state *horai.TaskState) error {
+		if !s.isRunning.Load() {
+			return horai.ErrNotReady
+		}
+
+		if lastRequestID == nil {
+			lastRequestID = new(state.LastRequestID)
+		}
+
+		var reason error
+
+		switch {
+		case state.Unmanaged:
+			reason = horai.ErrTaskUnmanaged
+		case state.Status == horai.TaskStatusCompleted:
+			reason = horai.ErrTaskCompleted
+		case state.Status == horai.TaskStatusDisabled:
+			reason = horai.ErrTaskDisabled
+		case state.RunRequestID != "" || state.RunStartedAt != 0 || task.dispatched.Load() || state.LastRequestID != *lastRequestID:
+			// A competing request can finish before the fenced write retries.
+			reason = horai.ErrTaskAlreadyDispatched
+		case state.Status == horai.TaskStatusPaused:
+			reason = horai.ErrTaskPaused
+		}
+
+		if reason != nil {
+			return fmt.Errorf("%w: %w", horai.ErrInvalidTransition, reason)
+		}
+
+		transition.RequestRun(state, requestID, s.opts.clock.Now())
+
+		return nil
+	})
 }
 
 // startedWithin reports whether the task started a run — finished

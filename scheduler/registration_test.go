@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/altessa-s/go-horai"
+	"github.com/altessa-s/go-horai/scheduler"
 	"github.com/altessa-s/go-horai/task"
 )
 
@@ -45,7 +46,9 @@ func TestRegisterRejectsDuplicateID(t *testing.T) {
 		defer func() { require.NoError(t, first.Stop(t.Context())) }()
 
 		require.NoError(t, first.Trigger(t.Context(), cfg.ID))
-		require.Eventually(t, func() bool { return firstCalls.Load() == 1 }, time.Second, time.Millisecond)
+		time.Sleep(2 * scheduler.DefaultTickInterval)
+		synctest.Wait()
+		require.EqualValues(t, 1, firstCalls.Load())
 		require.Zero(t, secondCalls.Load())
 	})
 }
@@ -88,7 +91,8 @@ func TestConcurrentRegisterAcrossSchedulers(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				st := store(t)
-				first, second := engine(t, st), engine(t, st)
+				legacy := struct{ horai.Store }{st}
+				first, second := engine(t, legacy), engine(t, legacy)
 
 				cfg := task.Config{ID: "shared", Schedule: "@every 1h", Func: func(context.Context) error { return nil }}
 				if seeded {

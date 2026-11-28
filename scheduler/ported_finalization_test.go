@@ -20,7 +20,7 @@ import (
 )
 
 type takeoverOnFinish struct {
-	*memory.Store
+	horai.Store
 	done chan bool
 }
 

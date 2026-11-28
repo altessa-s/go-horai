@@ -47,6 +47,7 @@ import (
 // All exported methods are safe for concurrent use.
 type Scheduler struct {
 	storage horai.Store
+	control horai.ControlStore
 	history horai.HistoryStore // storage unless WithHistoryStore is set
 	opts    *options
 	logger  *slog.Logger
@@ -62,6 +63,7 @@ type Scheduler struct {
 	// leaderElector provides distributed leader election support.
 	// If set, tasks only execute when this node is the leader.
 	leaderElector horai.LeaderElector
+	leader        atomic.Bool
 
 	// readiness is evaluated at the start of each tick. When non-nil and
 	// returning false, the tick is skipped — the loop keeps running but no
@@ -71,15 +73,18 @@ type Scheduler struct {
 	ready             atomic.Bool
 
 	// metrics observes scheduler activity through the consumer-owned port.
-	metrics      horai.Metrics
-	registration [64]sync.Mutex
-	lifecycle    sync.Mutex
-	stopping     bool
-	stopped      chan struct{}
-	executions   atomic.Int32
+	metrics       horai.Metrics
+	registration  [64]sync.Mutex
+	lifecycle     sync.Mutex
+	starting      bool
+	stopping      bool
+	stopped       chan struct{}
+	stopHeartbeat func()
+	executions    atomic.Int32
+	invocations   atomic.Int32
 
 	// liveRuns holds the IDs of the runs this instance is executing right now,
-	// from just before ClaimRun until executeTask returns. Stale recovery uses
+	// from just before the claim until executeTask returns. Stale recovery uses
 	// it to tell a live run of this instance from one it abandoned.
 	slots    slotStrategy
 	liveRuns sync.Map // map[string]struct{}
@@ -90,17 +95,11 @@ type registeredTask struct {
 	config schedtask.Config
 	parsed schedule.Schedule
 
-	// dispatched is true from the moment a dispatch goroutine is spawned until
-	// that goroutine returns. It covers the queued-but-not-yet-started window
-	// that running does not: in static semaphore mode a dispatched goroutine
-	// blocks on the semaphore before reaching executeTask, so without this flag
-	// every subsequent tick would spawn another goroutine for the same task and
-	// the blocked set would grow without bound.
+	// dispatched reserves admission and execution for one dispatch, including
+	// the time a local Trigger may spend waiting for a static slot.
 	dispatched atomic.Bool
 
-	// running is true only while the task function is actually executing. It is
-	// read by recoverStaleTasks to distinguish a task executing in this process
-	// from one left behind by a crashed instance.
+	// running guards the claim, invocation and result writes.
 	running atomic.Bool
 }
 
@@ -127,8 +126,9 @@ func (t *registeredTask) release() { t.dispatched.Store(false) }
 
 // pendingTask holds task info for priority sorting.
 type pendingTask struct {
-	task  *registeredTask
-	state *horai.TaskState
+	task    *registeredTask
+	state   *horai.TaskState
+	trigger schedtask.RunTrigger
 }
 
 // New creates a new [Scheduler] backed by the provided [horai.Store] implementation.
@@ -191,8 +191,10 @@ func New(storage horai.Store, opts ...Option) (*Scheduler, error) {
 		o.historyStore = storage
 	}
 
+	control, _ := storage.(horai.ControlStore)
 	s := &Scheduler{
 		storage:       storage,
+		control:       control,
 		history:       o.historyStore,
 		opts:          o,
 		logger:        o.logger,
@@ -211,7 +213,9 @@ func New(storage horai.Store, opts ...Option) (*Scheduler, error) {
 // storage, recovers runs left unfinished by a previous crash — those owned by
 // this instance ID ([WithInstanceID]) that are not executing, and those whose
 // lease has expired — and starts the tick, cleanup, and stale-recovery
-// goroutines. Runs still held by other live instances are left alone.
+// loop. Runs still held by other live instances are left alone. With a
+// [horai.ControlStore], Start claims the instance ID before reading any tasks
+// and returns [horai.ErrInstanceIDInUse] if that ID has a live record.
 //
 // Start must be called exactly once. Calling Start on an already-running
 // scheduler returns an error. The provided context bounds only the start (the
@@ -220,68 +224,21 @@ func New(storage horai.Store, opts ...Option) (*Scheduler, error) {
 // whose lifecycle keeps only the context's values and is ended by
 // [Scheduler.Stop].
 func (s *Scheduler) Start(ctx context.Context) error {
-	s.lifecycle.Lock()
-	if s.stopping {
-		s.lifecycle.Unlock()
-		return errors.New("scheduler has stopped")
+	if err := s.start(ctx); err != nil {
+		return err
 	}
-
-	if !s.isRunning.CompareAndSwap(false, true) {
-		s.lifecycle.Unlock()
-		return errors.New("scheduler already running")
-	}
-
-	// The lifecycle keeps ctx's values but not its cancellation or deadline:
-	// ctx bounds only the start, and Stop ends the scheduler.
-	s.stopCtx, s.stopCtxCancel = context.WithCancel(context.WithoutCancel(ctx))
-	s.lifecycle.Unlock()
-
-	startCtx, startCancel := context.WithCancel(ctx)
-
-	stopStart := context.AfterFunc(s.stopCtx, startCancel) //nolint:contextcheck // Bridge Stop cancellation into the caller-bounded startup context.
-	defer stopStart()
-	defer startCancel()
-
-	// Load existing tasks from storage
-	if err := s.loadTasks(startCtx); err != nil {
-		s.stopCtxCancel()
-		s.isRunning.Store(false)
-
-		return coreerrs.WrapOperation(err, "load tasks")
-	}
-
-	// Recover any tasks left in Running status from a previous crash
-	s.recoverStaleTasks(startCtx, true)
-
-	// A start whose context ended (canceled or past its budget) does not
-	// start the loops, whatever the storage made of the context.
-	if err := startCtx.Err(); err != nil {
-		s.stopCtxCancel()
-		s.isRunning.Store(false)
-
-		return coreerrs.WrapOperation(err, "start scheduler")
-	}
-
-	s.lifecycle.Lock()
-	if s.stopping {
-		s.lifecycle.Unlock()
-		return horai.ErrNotReady
-	}
-
-	s.wg.Go(s.run)
-	s.lifecycle.Unlock()
 
 	logAttrs := []any{
 		slog.Duration("tick_interval", s.opts.tickInterval),
 		slog.Duration("stale_task_timeout", s.opts.staleTaskTimeout),
 	}
-	switch {
-	case s.opts.concurrencyLimit != nil:
+	switch slots := s.slots.(type) {
+	case *dynamicSlots:
 		logAttrs = append(logAttrs,
 			slog.String("concurrency_mode", "dynamic"),
-			slog.Int("current_limit", s.opts.concurrencyLimit()),
+			slog.Int("current_limit", slots.sampleLimit()),
 			slog.Int("reserved_high_priority_slots", s.opts.reservedHighPrioritySlots))
-	case s.opts.maxConcurrentTasks > 0:
+	case *staticSlots:
 		logAttrs = append(logAttrs,
 			slog.Int("max_concurrent_tasks", s.opts.maxConcurrentTasks),
 			slog.Int("reserved_high_priority_slots", s.opts.reservedHighPrioritySlots))
@@ -302,16 +259,109 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
+func (s *Scheduler) start(ctx context.Context) error {
+	s.lifecycle.Lock()
+	if s.stopping {
+		s.lifecycle.Unlock()
+		return errors.New("scheduler has stopped")
+	}
+
+	if s.starting || s.isRunning.Load() {
+		s.lifecycle.Unlock()
+		return errors.New("scheduler already running")
+	}
+
+	// The lifecycle keeps ctx's values but not its cancellation or deadline:
+	// ctx bounds only the start, and Stop ends the scheduler.
+	s.stopCtx, s.stopCtxCancel = context.WithCancel(context.WithoutCancel(ctx))
+	s.starting = true
+	s.wg.Add(1)
+
+	s.lifecycle.Unlock()
+	defer s.wg.Done()
+
+	var stopHeartbeat func()
+
+	var refreshHeartbeat chan struct{}
+
+	started := false
+	defer func() {
+		if !started {
+			s.stopCtxCancel()
+
+			if stopHeartbeat != nil {
+				stopHeartbeat()
+			}
+		}
+
+		s.lifecycle.Lock()
+		s.starting = false
+		s.lifecycle.Unlock()
+	}()
+
+	startCtx, startCancel := context.WithCancel(ctx)
+
+	stopStart := context.AfterFunc(s.stopCtx, startCancel) //nolint:contextcheck // Bridge Stop cancellation into the caller-bounded startup context.
+	defer stopStart()
+	defer startCancel()
+
+	if s.control != nil {
+		var err error
+
+		refreshHeartbeat = make(chan struct{}, 1)
+
+		stopHeartbeat, err = s.startInstanceHeartbeat(startCtx, s.stopCtx, refreshHeartbeat)
+		if err != nil {
+			return coreerrs.WrapOperation(err, "claim scheduler instance")
+		}
+	}
+
+	// Load existing tasks from storage
+	if err := s.loadTasks(startCtx); err != nil {
+		return coreerrs.WrapOperation(err, "load tasks")
+	}
+
+	// Recover any tasks left in Running status from a previous crash
+	s.recoverStaleTasks(startCtx, true)
+
+	// A start whose context ended (canceled or past its budget) does not
+	// start the loops, whatever the storage made of the context.
+	if err := startCtx.Err(); err != nil {
+		return coreerrs.WrapOperation(err, "start scheduler")
+	}
+
+	s.lifecycle.Lock()
+	if s.stopping {
+		s.lifecycle.Unlock()
+		return horai.ErrNotReady
+	}
+
+	s.stopHeartbeat = stopHeartbeat
+	s.isRunning.Store(true)
+	s.wg.Go(s.run)
+
+	if refreshHeartbeat != nil {
+		refreshHeartbeat <- struct{}{}
+	}
+
+	started = true
+	s.lifecycle.Unlock()
+
+	return nil
+}
+
 // Stop gracefully stops the scheduler by canceling the internal context and
 // waiting for all in-flight task goroutines to finish. If the provided context
 // expires before all tasks complete, Stop returns the context error and some
-// tasks may still be running in the background.
+// tasks may still be running in the background. With a [horai.ControlStore],
+// the heartbeat keeps the instance ID claimed until the drain ends, then
+// stops before the instance record is deleted.
 //
 // Calling Stop on an already-stopped scheduler is a no-op and returns nil.
 // Stop must be called after [Scheduler.Start].
 func (s *Scheduler) Stop(ctx context.Context) error {
 	s.lifecycle.Lock()
-	if !s.isRunning.Load() && !s.stopping {
+	if !s.starting && !s.isRunning.Load() && !s.stopping {
 		s.lifecycle.Unlock()
 		return nil
 	}
@@ -322,7 +372,17 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 		s.stopCtxCancel()
 
 		s.stopped = make(chan struct{})
-		go func() { s.wg.Wait(); close(s.stopped) }()
+		stopHeartbeat := s.stopHeartbeat
+
+		go func() {
+			s.wg.Wait()
+
+			if stopHeartbeat != nil {
+				stopHeartbeat()
+			}
+
+			close(s.stopped)
+		}()
 	}
 
 	done := s.stopped
@@ -344,20 +404,23 @@ func (s *Scheduler) isLeader() bool {
 		return true
 	}
 
-	return s.leaderElector.IsLeader()
+	leader := s.leaderElector.IsLeader()
+	s.leader.Store(leader)
+
+	return leader
 }
 
 // isReady reports whether the scheduler's readiness probe (if configured)
 // returns true. When no [WithReadiness] was provided, isReady always
 // returns true. Safe for concurrent use.
-func (s *Scheduler) isReady() bool {
+func (s *Scheduler) isReady(usePrevious bool) bool {
 	if s.readiness == nil {
 		return true
 	}
 	// Reentrant and concurrent observations use the last completed sample.
 	// A readiness callback may inspect Status without recursively invoking itself.
 	if !s.readinessSampling.CompareAndSwap(false, true) {
-		return s.ready.Load()
+		return usePrevious && s.ready.Load()
 	}
 	defer s.readinessSampling.Store(false)
 
@@ -379,7 +442,7 @@ func (s *Scheduler) Status() Status {
 	running := s.isRunning.Load()
 	count, available, high := s.slots.status()
 
-	return Status{running, s.isLeader(), s.isReady(), count, available, high}
+	return Status{running, s.isLeader(), s.isReady(true), count, available, high}
 }
 func (s *Scheduler) since(t time.Time) time.Duration { return s.opts.clock.Now().Sub(t) }
 func (s *Scheduler) registrationLock(id string) *sync.Mutex {

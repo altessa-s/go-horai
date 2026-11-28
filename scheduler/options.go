@@ -37,6 +37,9 @@ const (
 	// DefaultCleanupInterval is the default interval between periodic history
 	// cleanup runs. See [WithCleanupInterval].
 	DefaultCleanupInterval = 1 * time.Hour
+	// DefaultHeartbeatInterval is the default interval between instance status writes.
+	// See [WithHeartbeatInterval].
+	DefaultHeartbeatInterval = 5 * time.Second
 	// DefaultStorageTimeout is the default per-operation deadline applied to
 	// every [horai.Store] call the scheduler makes on its own behalf.
 	// See [WithStorageTimeout].
@@ -58,6 +61,7 @@ type options struct {
 	historyRetention          time.Duration `optgen:"default=DefaultHistoryRetention" optval:"nonpositive"`
 	staleTaskTimeout          time.Duration `optgen:"default=DefaultStaleTaskTimeout" optval:"nonpositive"`
 	cleanupInterval           time.Duration `optgen:"default=DefaultCleanupInterval" optval:"nonpositive"`
+	heartbeatInterval         time.Duration `optgen:"default=DefaultHeartbeatInterval" optval:"nonpositive"`
 	storageTimeout            time.Duration `optgen:"default=DefaultStorageTimeout" optval:"nonpositive"`
 	runOnStartGrace           time.Duration `optgen:"default=DefaultRunOnStartGrace" optval:"nonpositive"`
 	instanceID                string
