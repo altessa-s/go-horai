@@ -26,12 +26,11 @@ var (
 	// ErrUnsupportedDialect is returned by [New] for a dialect other than
 	// [Postgres] or [MySQL].
 	ErrUnsupportedDialect = errors.New("sqldb: unsupported dialect")
-	// ErrInvalidTableName is returned by [New] when a table name is not a plain
-	// SQL identifier, optionally qualified by one schema name, or a part of it
-	// exceeds 63 characters.
+	// ErrInvalidTableName is returned for malformed table names or when the
+	// instances table shares a name with the tasks or history table.
 	ErrInvalidTableName = errors.New("sqldb: invalid table name")
 	// ErrValueTooLong is returned by writes whose ID-like value exceeds its
-	// column: task, history and run IDs hold at most [MaxIDLength] characters,
+	// column: task, history, run, request and instance IDs hold at most [MaxIDLength] characters,
 	// a schedule at most [MaxScheduleLength]. Rejecting them up front matters
 	// because PostgreSQL silently trims excess trailing spaces, which would
 	// make "id" and "id " (past the limit) the same row.
@@ -40,7 +39,7 @@ var (
 
 // Column limits for ID-like values, in characters.
 const (
-	// MaxIDLength bounds task, history and run IDs.
+	// MaxIDLength bounds task, history, run, request and instance IDs.
 	MaxIDLength = 255
 	// MaxScheduleLength bounds a task's schedule expression.
 	MaxScheduleLength = 1024

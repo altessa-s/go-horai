@@ -36,6 +36,28 @@ func WithHistoryTable[T interface{ string | *string }](v T) Option {
 	}
 }
 
+// WithInstancesTable sets the instancesTable option.
+func WithInstancesTable[T interface{ string | *string }](v T) Option {
+	return func(o *options) {
+		var value string
+		switch t := any(v).(type) {
+		case string:
+			value = t
+		case *string:
+			if t == nil {
+				return
+			}
+			value = *t
+		}
+		transformedValue := strings.TrimSpace(value)
+
+		if transformedValue == "" {
+			return
+		}
+		o.instancesTable = transformedValue
+	}
+}
+
 // WithTasksTable sets the tasksTable option.
 func WithTasksTable[T interface{ string | *string }](v T) Option {
 	return func(o *options) {
@@ -61,8 +83,9 @@ func WithTasksTable[T interface{ string | *string }](v T) Option {
 // defaultOptions returns the default values for options.
 func defaultOptions() *options {
 	return &options{
-		historyTable: DefaultHistoryTable,
-		tasksTable:   DefaultTasksTable,
+		historyTable:   DefaultHistoryTable,
+		instancesTable: DefaultInstancesTable,
+		tasksTable:     DefaultTasksTable,
 	}
 }
 
