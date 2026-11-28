@@ -64,9 +64,6 @@ type ControlTestStore interface {
 	horai.ControlStore
 }
 
-// latestHistoryContract is the optional contract for stores that support batch history reads.
-var latestHistoryContract func(*testing.T, ControlTestStore)
-
 // RunControl runs the control storage contracts on fresh isolated stores.
 // Use [Run] as well to exercise the baseline contracts.
 func RunControl(t *testing.T, newStore func(testing.TB) ControlTestStore) {
@@ -79,14 +76,12 @@ func RunControl(t *testing.T, newStore func(testing.TB) ControlTestStore) {
 		})
 	}
 
-	if latestHistoryContract != nil {
-		t.Run("LatestHistory", func(t *testing.T) {
-			t.Parallel()
+	t.Run("LatestHistory", func(t *testing.T) {
+		t.Parallel()
 
-			store := newStore(t)
-			if _, ok := store.(horai.LatestHistoryReader); ok {
-				latestHistoryContract(t, store)
-			}
-		})
-	}
+		store := newStore(t)
+		if _, ok := store.(horai.LatestHistoryReader); ok {
+			LatestHistory(t, store)
+		}
+	})
 }
