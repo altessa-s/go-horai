@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,11 +20,126 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
 	"github.com/altessa-s/go-horai"
+	"github.com/altessa-s/go-horai/internal/testhelpers"
 	"github.com/altessa-s/go-horai/storage/sqldb"
+	"github.com/altessa-s/go-horai/storage/storagetest"
 )
+
+func sqlControlFactory(db *sql.DB, dialect sqldb.Dialect) func(testing.TB) storagetest.ControlTestStore {
+	return func(t testing.TB) storagetest.ControlTestStore {
+		t.Helper()
+
+		s := sqlStore(t, db, dialect, namespace())
+		require.NoError(t, s.EnsureSchema(t.Context()))
+		require.NoError(t, s.EnsureSchema(t.Context()))
+
+		return s
+	}
+}
+
+func postgresControlIsolation(t *testing.T, dsn string) {
+	t.Helper()
+
+	for _, mode := range []string{"repeatable read", "serializable"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, err := pgx.ParseConfig(dsn)
+			require.NoError(t, err)
+
+			cfg.RuntimeParams["default_transaction_isolation"] = mode
+			db := stdlib.OpenDB(*cfg)
+
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			var isolation string
+
+			require.NoError(t, db.QueryRowContext(t.Context(), "SHOW transaction_isolation").Scan(&isolation))
+			require.Equal(t, mode, isolation)
+			storagetest.RunControl(t, sqlControlFactory(db, sqldb.Postgres))
+		})
+	}
+}
+
+func postgresFinishRunDiagnostic(t *testing.T, s storagetest.ControlTestStore) {
+	t.Helper()
+
+	ctx := t.Context()
+	ok, err := s.CreateTask(ctx, &horai.TaskState{
+		ID: "diagnostic", Status: horai.TaskStatusActive, RunRequestID: "request", RunRequestedAt: 10,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = s.ClaimRequestedRun(ctx, "diagnostic", horai.RequestedRunClaim{
+		RequestID: "request", RunID: "run", StartedAt: 20, LeaseUntil: 30,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	prefix := strings.Repeat("🌱", horai.MaxLastErrorLength-3)
+	ok, err = s.FinishRun(ctx, "diagnostic", "run", horai.RunResult{
+		StartedAt: 20, EndedAt: 22, Error: prefix + "\x00\xff\xfeextra",
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	got, err := s.GetTask(ctx, "diagnostic")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, prefix+"���", got.LastError)
+	require.Zero(t, got.RunStartedAt)
+	require.Zero(t, got.RunLeaseUntil)
+	require.Empty(t, got.RunRequestID)
+	require.Zero(t, got.RunRequestedAt)
+	require.Equal(t, "request", got.LastRequestID)
+}
+
+func postgresLegacyInstancesTableName(t *testing.T, db *sql.DB, dsn string) {
+	t.Helper()
+
+	ctx := t.Context()
+	schema := namespace()
+	_, err := db.ExecContext(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := db.ExecContext(context.WithoutCancel(ctx), "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	})
+
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+
+	cfg.RuntimeParams["search_path"] = schema
+	legacyDB := stdlib.OpenDB(*cfg)
+
+	t.Cleanup(func() { require.NoError(t, legacyDB.Close()) })
+
+	run := legacySQL(t, legacyDB, sqldb.Postgres, "legacy")
+	createLegacySchema(run, sqldb.Postgres)
+	legacyCreate(run, sqldb.Postgres)
+	run("ALTER TABLE legacy_tasks RENAME TO scheduler_instances")
+
+	tasks := sqldb.WithTasksTable("scheduler_instances")
+	history := sqldb.WithHistoryTable("legacy_history")
+	_, err = sqldb.New(legacyDB, sqldb.Postgres, tasks, history)
+	require.ErrorIs(t, err, sqldb.ErrInvalidTableName)
+
+	st, err := sqldb.New(legacyDB, sqldb.Postgres, tasks, history, sqldb.WithInstancesTable(schema+".scheduler_instances"))
+	require.NoError(t, err)
+	require.ErrorIs(t, st.EnsureSchema(ctx), sqldb.ErrInvalidTableName)
+
+	st, err = sqldb.New(legacyDB, sqldb.Postgres, tasks, history, sqldb.WithInstancesTable("instance_status"))
+	require.NoError(t, err)
+	require.NoError(t, st.EnsureSchema(ctx))
+	task, err := st.GetTask(ctx, "preserved")
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.Equal(t, "legacy description", task.Description)
+}
 
 func sqlStore(t testing.TB, db *sql.DB, dialect sqldb.Dialect, ns string) *sqldb.Store {
 	t.Helper()
@@ -67,6 +184,16 @@ func schemaUpgrade(t *testing.T, db *sql.DB, dialect sqldb.Dialect, addr string)
 			createLegacySchema(run, dialect)
 			legacyCreate(run, dialect)
 			legacyAddHistory(run)
+
+			if mode == "previous" && dialect == sqldb.MySQL {
+				var database string
+
+				require.NoError(t, db.QueryRowContext(t.Context(), "SELECT DATABASE()").Scan(&database))
+				collision, err := sqldb.New(db, dialect, sqldb.WithTasksTable(tasks), sqldb.WithHistoryTable(history),
+					sqldb.WithInstancesTable(database+"."+tasks))
+				require.NoError(t, err)
+				require.ErrorIs(t, collision.EnsureSchema(t.Context()), sqldb.ErrInvalidTableName)
+			}
 
 			index := tasks + "_unfinished_idx"
 
@@ -380,4 +507,106 @@ func createLegacySchema(run func(string, ...any), dialect sqldb.Dialect) {
 )`)
 	run("CREATE INDEX legacy_tasks_due_idx ON legacy_tasks (status, next_run_at)")
 	run("CREATE INDEX legacy_tasks_unfinished_idx ON legacy_tasks (run_started_at) WHERE run_started_at <> 0")
+}
+
+func TestMySQLClaimInstanceErrors(t *testing.T) {
+	t.Parallel()
+
+	errBoom := errors.New("insert failed")
+	state := horai.InstanceState{ID: "owner", ExpiresAt: 20}
+	columns := []string{"id", "started_at", "heartbeat_at", "expires_at", "running", "leader", "ready", "executing_tasks",
+		"available_slots", "available_high_priority_slots", "registered_tasks"}
+
+	for _, tc := range []struct {
+		name      string
+		now       int64
+		insertErr error
+		exists    bool
+		want      bool
+	}{
+		{name: "expired_identical", now: 21, insertErr: &mysql.MySQLError{Number: 1062}, exists: true, want: true},
+		{name: "live_at_boundary", now: 20, insertErr: &mysql.MySQLError{Number: 1062}, exists: true},
+		{name: "deleted_after_duplicate", now: 21, insertErr: &mysql.MySQLError{Number: 1062}, want: true},
+		{name: "insert_failure", now: 20, insertErr: errBoom, exists: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			inserts := 0
+			db, fake := testhelpers.NewFakeSQL(t, func(q string, _ []any) testhelpers.FakeSQLReply {
+				switch {
+				case strings.HasPrefix(q, "INSERT"):
+					inserts++
+					if inserts == 1 {
+						return testhelpers.FakeSQLReply{Err: tc.insertErr}
+					}
+
+					return testhelpers.FakeSQLReply{Affected: 1}
+				case strings.HasPrefix(q, "SELECT"):
+					reply := testhelpers.FakeSQLReply{Columns: columns}
+					if tc.exists {
+						reply.Rows = [][]driver.Value{{state.ID, int64(0), int64(0), state.ExpiresAt, false, false, false,
+							int64(0), int64(0), int64(0), int64(0)}}
+					}
+
+					return reply
+				default:
+					return testhelpers.FakeSQLReply{}
+				}
+			})
+			store, err := sqldb.New(db, sqldb.MySQL)
+			require.NoError(t, err)
+
+			won, err := store.ClaimInstance(t.Context(), &state, tc.now)
+			require.Equal(t, tc.want, won)
+
+			if tc.insertErr == errBoom {
+				require.ErrorIs(t, err, errBoom)
+				require.Len(t, fake.Calls(), 2)
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			if !tc.exists {
+				require.Equal(t, 2, inserts)
+			}
+		})
+	}
+}
+
+func TestMySQLConditionalWriteRetries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		number uint16
+	}{
+		{"deadlock", 1213},
+		{"snapshot_conflict", 1020},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
+				calls++
+				if calls == 1 {
+					return testhelpers.FakeSQLReply{Err: &mysql.MySQLError{Number: tc.number}}
+				}
+
+				return testhelpers.FakeSQLReply{}
+			})
+			s, err := sqldb.New(db, sqldb.MySQL)
+			require.NoError(t, err)
+			ok, err := s.RenewRun(t.Context(), "task", "run", 20)
+			require.NoError(t, err)
+			require.False(t, ok)
+
+			queries := fake.Calls()
+			require.Len(t, queries, 2)
+			require.Equal(t, queries[0], queries[1])
+		})
+	}
 }

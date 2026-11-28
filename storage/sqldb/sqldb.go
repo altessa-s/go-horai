@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -45,10 +46,10 @@ type Store struct {
 	db      *sql.DB
 	dialect dialect
 
-	tasksTable, historyTable, instancesTable string // quoted
-	tasksName, historyName                   string // unqualified, for index names
-	tasksSchema, historySchema               string // schema qualifiers, if any
-	instancesName                            string // unqualified, for the advisory lock
+	tasksTable, historyTable, instancesTable    string // quoted
+	tasksName, historyName                      string // unqualified, for index names
+	tasksSchema, historySchema, instancesSchema string // schema qualifiers, if any
+	instancesName                               string // unqualified, for the advisory lock
 
 	stmts statements
 
@@ -112,7 +113,12 @@ func New(db *sql.DB, d Dialect, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("instancesTable: %w: %v", ErrInvalidTableName, err)
 	}
 
+	if s.instancesTable == s.tasksTable || s.instancesTable == s.historyTable {
+		return nil, instanceTableConflict(s.instancesTable)
+	}
+
 	s.instancesName = sqldialect.Unqualified(o.instancesTable)
+	s.instancesSchema = sqldialect.Qualifier(o.instancesTable)
 	s.tasksName = sqldialect.Unqualified(o.tasksTable)
 	s.tasksSchema = sqldialect.Qualifier(o.tasksTable)
 	s.historyName = sqldialect.Unqualified(o.historyTable)
@@ -246,9 +252,9 @@ func (s *Store) CreateTask(ctx context.Context, state *horai.TaskState) (bool, e
 		return false, err
 	}
 
-	res, err := s.db.ExecContext(ctx, s.stmts.createTask, append([]any{state.ID}, args...)...)
+	res, err := s.execConditional(ctx, s.stmts.createTask, append([]any{state.ID}, args...)...)
 	if err != nil {
-		if s.dialect.name == MySQL {
+		if s.dialect.name == MySQL && !isRetryableWrite(err) && ctx.Err() == nil {
 			if existing, getErr := s.GetTask(ctx, state.ID); getErr == nil && existing != nil {
 				return false, nil
 			}
@@ -305,7 +311,7 @@ func (s *Store) FinishRun(ctx context.Context, id, runID string, result horai.Ru
 		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt,
 		result.RunAt, result.Schedule, result.ScheduleRevision, result.NextRunAt == 0,
 		result.StartedAt, result.EndedAt,
-		result.Success, result.Error,
+		result.Success, sanitizeLastError(result.Error),
 		id, runID,
 	)
 }
@@ -313,7 +319,7 @@ func (s *Store) FinishRun(ctx context.Context, id, runID string, result horai.Ru
 // affected runs a conditional write and reports whether it updated one row.
 // Task mutations increment revision, so MySQL counts a matched task as changed.
 func (s *Store) affected(ctx context.Context, op, query string, args ...any) (bool, error) {
-	res, err := s.db.ExecContext(ctx, query, args...)
+	res, err := s.execConditional(ctx, query, args...)
 	if err != nil {
 		return false, coreerrs.WrapOperation(err, op)
 	}
@@ -324,6 +330,76 @@ func (s *Store) affected(ctx context.Context, op, query string, args ...any) (bo
 	}
 
 	return n == 1, nil
+}
+
+// execConditional repeats only writes the server aborted. Every ExecContext
+// runs in a new implicit transaction, so it rechecks the original predicate.
+func (s *Store) execConditional(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	const maxAttempts = 8
+
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		res, err := s.db.ExecContext(ctx, query, args...)
+		if attempt == maxAttempts || !isRetryableWrite(err) {
+			return res, err
+		}
+	}
+}
+
+func isRetryableWrite(err error) bool {
+	if state, ok := errors.AsType[interface {
+		error
+		SQLState() string
+	}](err); ok {
+		switch state.SQLState() {
+		case "40001", "40P01": // serialization failure, deadlock
+			return true
+		}
+	}
+
+	number := mysqlErrorNumber(err)
+
+	return number == mysqlLockDeadlock || number == mysqlRecordChanged
+}
+
+const (
+	mysqlDuplicateEntry = 1062 // ER_DUP_ENTRY
+	mysqlLockDeadlock   = 1213 // ER_LOCK_DEADLOCK
+	mysqlRecordChanged  = 1020 // ER_CHECKREAD, a MariaDB snapshot conflict
+)
+
+func mysqlErrorNumber(err error) uint64 {
+	// go-sql-driver/mysql exposes the server number as a field. Inspect
+	// only its concrete error type to keep the driver a caller dependency.
+	const maxErrorNodes = 32
+
+	var number uint64
+
+	_ = coreerrs.Walk(err, maxErrorNodes, func(err error) bool {
+		v := reflect.ValueOf(err)
+		if v.Kind() != reflect.Pointer || v.IsNil() {
+			return true
+		}
+
+		t := v.Type().Elem()
+		if t.PkgPath() != "github.com/go-sql-driver/mysql" || t.Name() != "MySQLError" {
+			return true
+		}
+
+		code := v.Elem().FieldByName("Number")
+		if code.Kind() != reflect.Uint16 {
+			return true
+		}
+
+		number = code.Uint()
+
+		return false
+	})
+
+	return number
 }
 
 // DeleteTask removes the task and its history in one transaction. Deleting a
@@ -499,8 +575,31 @@ func taskArgs(state *horai.TaskState) ([]any, error) {
 		state.SkipNextRun, state.DisableHistory, state.Unmanaged, state.OneShot,
 		string(meta), state.CreatedAt, state.UpdatedAt,
 		max(state.ConfigRevision, 1), state.ScheduleRevision, state.DeclaredSchedule, state.ScheduleOverridden,
-		state.LastError, state.RunRequestID, state.RunRequestedAt, state.LastRequestID,
+		sanitizeLastError(state.LastError), state.RunRequestID, state.RunRequestedAt, state.LastRequestID,
 	}, nil
+}
+
+// sanitizeLastError replaces NUL and each invalid UTF-8 byte with U+FFFD and
+// keeps at most MaxLastErrorLength characters.
+func sanitizeLastError(value string) string {
+	var b strings.Builder
+
+	count := 0
+	for _, r := range value {
+		if count == horai.MaxLastErrorLength {
+			break
+		}
+
+		if r == 0 {
+			r = utf8.RuneError
+		}
+
+		count++
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
 }
 
 // rowScanner is the common part of *sql.Row and *sql.Rows.

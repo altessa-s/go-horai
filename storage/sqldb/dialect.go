@@ -26,9 +26,8 @@ var (
 	// ErrUnsupportedDialect is returned by [New] for a dialect other than
 	// [Postgres] or [MySQL].
 	ErrUnsupportedDialect = errors.New("sqldb: unsupported dialect")
-	// ErrInvalidTableName is returned by [New] when a table name is not a plain
-	// SQL identifier, optionally qualified by one schema name, or a part of it
-	// exceeds 63 characters.
+	// ErrInvalidTableName is returned for malformed table names or when the
+	// instances table shares a name with the tasks or history table.
 	ErrInvalidTableName = errors.New("sqldb: invalid table name")
 	// ErrValueTooLong is returned by writes whose ID-like value exceeds its
 	// column: task, history, run, request and instance IDs hold at most [MaxIDLength] characters,

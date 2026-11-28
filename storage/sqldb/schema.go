@@ -6,6 +6,8 @@ package sqldb
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"strings"
 
 	coreerrs "github.com/altessa-s/go-atlas-core/errors"
@@ -28,6 +30,14 @@ import (
 // turns instead of colliding in the catalog. MySQL serializes concurrent
 // CREATE TABLE IF NOT EXISTS itself.
 func (s *Store) EnsureSchema(ctx context.Context) error {
+	if err := s.checkInstanceTable(ctx, s.tasksTable, s.tasksName, s.tasksSchema); err != nil {
+		return err
+	}
+
+	if err := s.checkInstanceTable(ctx, s.historyTable, s.historyName, s.historySchema); err != nil {
+		return err
+	}
+
 	if s.dialect.name == Postgres {
 		return coreerrs.WrapOperation(sqldialect.ExecPostgresDDL(ctx, s.db, []string{s.tasksName, s.historyName, s.instancesName}, s.postgresSchema()),
 			"create scheduler schema")
@@ -52,6 +62,64 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	}
 
 	return s.mysqlEnsureTaskIndex(ctx, "requested", "run_request_id")
+}
+
+func instanceTableConflict(table string) error {
+	return fmt.Errorf("%w: instances table %s also names the tasks or history table; configure a distinct instances table",
+		ErrInvalidTableName, table)
+}
+
+func (s *Store) checkInstanceTable(ctx context.Context, table, name, schema string) error {
+	// Only names that can match need a server round trip.
+	instancesName := s.instancesName
+	if name != instancesName && (s.dialect.name == Postgres || !strings.EqualFold(name, instancesName)) {
+		return nil
+	}
+
+	instancesSchema := s.instancesSchema
+
+	var same bool
+
+	if s.dialect.name == Postgres {
+		// Existing relations follow the search path. An unqualified
+		// CREATE TABLE targets current_schema() even if a later schema
+		// already contains a table with that name.
+		const query = "SELECT COALESCE(to_regclass($1) = to_regclass($2), FALSE)" +
+			" OR COALESCE(COALESCE(NULLIF($3, ''), current_schema()::text) =" +
+			" COALESCE(NULLIF($4, ''), current_schema()::text), FALSE)"
+		if err := s.db.QueryRowContext(ctx, query, s.instancesTable, table, instancesSchema, schema).Scan(&same); err != nil {
+			return coreerrs.WrapOperation(err, "resolve scheduler table names")
+		}
+	} else {
+		var (
+			database sql.NullString
+			foldCase int
+		)
+
+		const query = "SELECT DATABASE(), @@lower_case_table_names"
+		if err := s.db.QueryRowContext(ctx, query).Scan(&database, &foldCase); err != nil {
+			return coreerrs.WrapOperation(err, "resolve scheduler table names")
+		}
+
+		if schema == "" {
+			schema = database.String
+		}
+
+		if instancesSchema == "" {
+			instancesSchema = database.String
+		}
+
+		same = name == instancesName && schema == instancesSchema
+		if foldCase != 0 {
+			same = strings.EqualFold(name, instancesName) && strings.EqualFold(schema, instancesSchema)
+		}
+	}
+
+	if same {
+		return instanceTableConflict(s.instancesTable)
+	}
+
+	return nil
 }
 
 // addedColumn describes a column EnsureSchema adds to an existing table.

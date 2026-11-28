@@ -6,6 +6,8 @@ package sqldb
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"iter"
 	"slices"
 	"strings"
@@ -103,16 +105,18 @@ func (s *Store) ClaimInstance(ctx context.Context, state *horai.InstanceState, n
 		}
 
 		won, err = s.affected(ctx, op, s.stmts.insertInstance, args...)
-		if err == nil {
-			return won, nil
+		if mysqlErrorNumber(err) != mysqlDuplicateEntry {
+			return won, err
 		}
 
-		// As for CreateTask, the primary key is the only unique constraint.
-		// Read it after an INSERT failure to resolve a collision without
-		// depending on a particular database/sql driver.
+		// The owner may have deleted the row since the duplicate was reported.
 		existing, readErr := scanInstance(s.db.QueryRowContext(ctx, s.stmts.instance, state.ID))
+		if errors.Is(readErr, sql.ErrNoRows) {
+			continue
+		}
+
 		if readErr != nil {
-			return false, err
+			return false, coreerrs.WrapOperation(readErr, "read scheduler instance after duplicate claim")
 		}
 
 		if existing.ExpiresAt >= now {

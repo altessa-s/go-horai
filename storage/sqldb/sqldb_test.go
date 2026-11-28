@@ -50,6 +50,16 @@ func TestNewValidation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = sqldb.New(db, sqldb.Postgres, sqldb.WithTasksTable(strings.Repeat("t", 63)))
 	require.NoError(t, err, "63 characters is the limit, not over it")
+
+	for _, opt := range []sqldb.Option{
+		sqldb.WithTasksTable("scheduler_instances"),
+		sqldb.WithHistoryTable("scheduler_instances"),
+		sqldb.WithInstancesTable("scheduler_tasks"),
+		sqldb.WithInstancesTable("scheduler_history"),
+	} {
+		_, err := sqldb.New(db, sqldb.Postgres, opt)
+		require.ErrorIs(t, err, sqldb.ErrInvalidTableName)
+	}
 }
 
 // TestEnsureSchemaMySQLBinaryTypes pins that the MySQL schema declares every
@@ -260,54 +270,61 @@ func TestMySQLCreateTaskResolvesInsertFailure(t *testing.T) {
 	}
 }
 
-func TestMySQLClaimInstanceWithNoChangedRows(t *testing.T) {
+type sqlStateError string
+
+func (e sqlStateError) Error() string    { return string(e) }
+func (e sqlStateError) SQLState() string { return string(e) }
+
+func TestPostgresConditionalWriteRetries(t *testing.T) {
 	t.Parallel()
 
-	state := horai.InstanceState{ID: "owner", ExpiresAt: 20}
-	columns := []string{"id", "started_at", "heartbeat_at", "expires_at", "running", "leader", "ready", "executing_tasks",
-		"available_slots", "available_high_priority_slots", "registered_tasks"}
+	errFirst := sqlStateError("40001")
+	calls := 0
+	db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
+		calls++
+		if calls == 1 {
+			return testhelpers.FakeSQLReply{Err: errFirst}
+		}
 
-	for _, tc := range []struct {
-		name   string
-		now    int64
-		exists bool
-		want   bool
-	}{
-		{name: "expired_identical", now: 21, exists: true, want: true},
-		{name: "live_at_boundary", now: 20, exists: true},
-		{name: "insert_failure", now: 21},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		return testhelpers.FakeSQLReply{}
+	})
+	s, err := sqldb.New(db, sqldb.Postgres)
+	require.NoError(t, err)
+	ok, err := s.RenewRun(t.Context(), "task", "run", 20)
+	require.NoError(t, err)
+	require.False(t, ok)
 
-			db, _ := testhelpers.NewFakeSQL(t, func(q string, _ []any) testhelpers.FakeSQLReply {
-				switch {
-				case strings.HasPrefix(q, "INSERT"):
-					return testhelpers.FakeSQLReply{Err: errBoom}
-				case strings.HasPrefix(q, "SELECT"):
-					reply := testhelpers.FakeSQLReply{Columns: columns}
-					if tc.exists {
-						reply.Rows = [][]driver.Value{{state.ID, int64(0), int64(0), state.ExpiresAt, false, false, false,
-							int64(0), int64(0), int64(0), int64(0)}}
-					}
+	queries := fake.Calls()
+	require.Len(t, queries, 2)
+	require.Equal(t, queries[0], queries[1])
+}
 
-					return reply
-				default:
-					return testhelpers.FakeSQLReply{}
-				}
-			})
-			store, err := sqldb.New(db, sqldb.MySQL)
-			require.NoError(t, err)
+func TestConditionalWriteRetryStops(t *testing.T) {
+	t.Parallel()
 
-			won, err := store.ClaimInstance(t.Context(), &state, tc.now)
-			require.Equal(t, tc.want, won)
+	for _, canceled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-			if tc.exists {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, errBoom)
+		db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
+			if canceled {
+				cancel()
 			}
+
+			return testhelpers.FakeSQLReply{Err: sqlStateError("40001")}
 		})
+		s, err := sqldb.New(db, sqldb.Postgres)
+		require.NoError(t, err)
+		ok, err := s.RenewRun(ctx, "task", "run", 20)
+		require.False(t, ok)
+
+		if canceled {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Len(t, fake.Calls(), 1)
+		} else {
+			require.ErrorIs(t, err, sqlStateError("40001"))
+			require.Len(t, fake.Calls(), 8)
+		}
 	}
 }
 

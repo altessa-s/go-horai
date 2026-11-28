@@ -193,17 +193,18 @@ func TestSQL(t *testing.T) {
 
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			require.Eventually(t, func() bool { return db.PingContext(t.Context()) == nil }, time.Minute, 100*time.Millisecond)
-			factory := func(t testing.TB) storagetest.ControlTestStore {
-				t.Helper()
 
-				s := sqlStore(t, db, dialect, namespace())
-				require.NoError(t, s.EnsureSchema(t.Context()))
-				require.NoError(t, s.EnsureSchema(t.Context()))
+			factory := sqlControlFactory(db, dialect)
 
-				return s
-			}
 			storagetest.Run(t, func(t testing.TB) horai.Store { return factory(t) })
 			t.Run("control", func(t *testing.T) { storagetest.RunControl(t, factory) })
+
+			if dialect == sqldb.Postgres {
+				t.Run("control_isolation", func(t *testing.T) { postgresControlIsolation(t, dsn) })
+				t.Run("finish_run_diagnostic", func(t *testing.T) { postgresFinishRunDiagnostic(t, factory(t)) })
+				t.Run("legacy_instances_table_name", func(t *testing.T) { postgresLegacyInstancesTableName(t, db, dsn) })
+			}
+
 			t.Run("ownership", func(t *testing.T) { endToEnd(t, factory(t)) })
 			t.Run("crash_recovery", func(t *testing.T) { crashRecovery(t, string(dialect), dsn) })
 			t.Run("schema_upgrade", func(t *testing.T) { schemaUpgrade(t, db, dialect, dsn) })
