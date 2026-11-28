@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sync"
 
-	horai "github.com/altessa-s/go-horai"
 	schedtask "github.com/altessa-s/go-horai/task"
 )
 
@@ -164,7 +163,7 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 		}
 
 		if _, static := s.slots.(*staticSlots); static {
-			s.wg.Go(func() { defer pt.task.release(); s.runTaskWithSemaphore(pt.task, pt.state) })
+			s.wg.Go(func() { defer pt.task.release(); s.runTaskWithSemaphore(pt) })
 			continue
 		}
 
@@ -174,17 +173,17 @@ func (s *Scheduler) dispatchPending(pending []pendingTask) {
 			continue
 		}
 
-		s.wg.Go(func() { defer pt.task.release(); defer release(); s.executeTask(s.stopCtx, pt.task, pt.state) })
+		s.wg.Go(func() { defer pt.task.release(); defer release(); s.executeTask(s.stopCtx, pt) })
 	}
 }
 
-// runTaskWithSemaphore acquires admission for static scheduled dispatch.
-func (s *Scheduler) runTaskWithSemaphore(task *registeredTask, state *horai.TaskState) {
-	release, ok := s.slots.acquire(s.stopCtx, task.config.Priority, true)
+// runTaskWithSemaphore acquires admission for static dispatch.
+func (s *Scheduler) runTaskWithSemaphore(pt pendingTask) {
+	release, ok := s.slots.acquire(s.stopCtx, pt.task.config.Priority, true)
 	if !ok {
 		return
 	}
 	defer release()
 
-	s.executeTask(s.stopCtx, task, state)
+	s.executeTask(s.stopCtx, pt)
 }

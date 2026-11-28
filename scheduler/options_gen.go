@@ -39,6 +39,13 @@ func WithConcurrencyLimit(v func() int) Option {
 	}
 }
 
+// WithHeartbeatInterval sets the heartbeatInterval option.
+func WithHeartbeatInterval(v time.Duration) Option {
+	return func(o *options) {
+		o.heartbeatInterval = v
+	}
+}
+
 // WithHistoryRetention sets the historyRetention option.
 func WithHistoryRetention(v time.Duration) Option {
 	return func(o *options) {
@@ -152,6 +159,7 @@ func WithTickInterval(v time.Duration) Option {
 func defaultOptions() *options {
 	return &options{
 		cleanupInterval:           DefaultCleanupInterval,
+		heartbeatInterval:         DefaultHeartbeatInterval,
 		historyRetention:          DefaultHistoryRetention,
 		logger:                    slog.New(slog.DiscardHandler),
 		maxConcurrentTasks:        DefaultMaxConcurrentTasks,

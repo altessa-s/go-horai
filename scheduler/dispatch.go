@@ -14,6 +14,7 @@ import (
 
 	corectx "github.com/altessa-s/go-atlas-core/context"
 	horai "github.com/altessa-s/go-horai"
+	schedtask "github.com/altessa-s/go-horai/task"
 )
 
 // storageCtx caps a scheduler-owned [horai.Store] call at [WithStorageTimeout].
@@ -103,20 +104,19 @@ func (s *Scheduler) tick() {
 	maps.Copy(tasksCopy, s.tasks)
 	s.mu.RUnlock()
 
+	pending := s.pendingRequests(tasksCopy)
 	now := s.opts.clock.Now()
 
 	dueStates, err := s.fetchDueStates(now.Unix(), len(tasksCopy))
 	if err != nil {
 		s.logger.ErrorContext(s.stopCtx, "failed to iterate due task states",
 			slog.Any("error", err))
-
-		return
 	}
 
 	// Collect pending tasks from the fetched states. horai.Store has already
 	// filtered on status and due time, so only process-local conditions are
 	// re-checked here.
-	pending := make([]pendingTask, 0, len(dueStates))
+	pending = slices.Grow(pending, len(dueStates))
 
 	for _, state := range dueStates {
 		// Only consider tasks that are registered in this process.
@@ -149,7 +149,7 @@ func (s *Scheduler) tick() {
 
 		// An earlier run is still unfinished — the task was paused and resumed
 		// while it ran — so ClaimRun would reject it; do not let it take a slot.
-		if state.RunStartedAt != 0 {
+		if state.RunStartedAt != 0 || (s.control != nil && state.RunRequestID != "") {
 			continue
 		}
 
@@ -158,11 +158,11 @@ func (s *Scheduler) tick() {
 			continue
 		}
 
-		pending = append(pending, pendingTask{task: task, state: state})
+		pending = append(pending, pendingTask{task: task, state: state, trigger: schedtask.RunTriggerSchedule})
 	}
 
-	// Sort by priority (highest first) using cmp.Compare
-	slices.SortFunc(pending, func(a, b pendingTask) int {
+	// Keep stored requests ahead of scheduled work at the same priority.
+	slices.SortStableFunc(pending, func(a, b pendingTask) int {
 		// Higher priority value = more important, so sort descending
 		return cmp.Compare(b.task.config.Priority, a.task.config.Priority)
 	})
@@ -203,7 +203,8 @@ func (s *Scheduler) applySkip(now time.Time, id string, due horai.TaskFence) {
 	defer cancel()
 
 	freshState, err := s.storage.GetTask(ctx, id)
-	if err != nil || freshState == nil || !freshState.SkipNextRun || horai.FenceOf(freshState) != due {
+	if err != nil || freshState == nil || !freshState.SkipNextRun || horai.FenceOf(freshState) != due ||
+		(s.control != nil && freshState.RunRequestID != "") {
 		// State changed concurrently or the read failed: leave it alone.
 		return
 	}

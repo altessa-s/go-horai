@@ -102,12 +102,14 @@ func (s *Scheduler) resetStaleTask(ctx context.Context, id string, stale horai.T
 
 	if state.Status == horai.TaskStatusRunning {
 		state.Status = horai.TaskStatusActive
-		if !state.OneShot && state.Schedule != "" {
-			s.advanceSchedule(opCtx, now, state)
-		} else if state.OneShot {
-			// Retry the abandoned occurrence now — unless the task was
-			// re-registered for a later one during the run, which keeps its time.
+		switch {
+		case s.control != nil && state.RunRequestID != "":
+			// Retry the request with the same schedule state. Only a finish
+			// can advance or exhaust the schedule for this request.
+		case state.OneShot:
 			state.NextRunAt = max(state.NextRunAt, now.Unix())
+		case state.Schedule != "":
+			s.advanceSchedule(opCtx, now, state)
 		}
 	}
 

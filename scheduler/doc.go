@@ -3,4 +3,6 @@
 // the LICENSE file.
 
 // Package scheduler orchestrates durable task execution over horai ports.
+// A store implementing the horai.ControlStore interface also enables stored run requests
+// and instance heartbeats.
 package scheduler

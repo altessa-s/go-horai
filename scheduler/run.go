@@ -20,7 +20,8 @@ import (
 )
 
 // executeTask runs a single task and records the result.
-func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state *horai.TaskState) {
+func (s *Scheduler) executeTask(ctx context.Context, pt pendingTask) {
+	task, state := pt.task, pt.state
 	if !task.running.CompareAndSwap(false, true) {
 		return // Already running
 	}
@@ -49,24 +50,17 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 		slog.String("priority", task.config.Priority.String()),
 		slog.String("run_id", runID))
 
-	// Atomically claim this occurrence (active→running) at the storage layer.
-	// The claim — not leadership — is the correctness boundary: even if two
-	// scheduler instances dispatch the same occurrence (e.g. during a
-	// leader-election split-brain window), the CAS in ClaimRun lets exactly one
-	// win, so the task body runs at most once per occurrence. state.NextRunAt and
-	// state.RunAt fence the occurrence. A lost claim (already running, advanced, or no longer
-	// active) is a clean no-op for this caller.
-	//
-	// The run is registered as live before the claim can make it visible, so
-	// stale recovery in this process never mistakes it for an abandoned run.
+	// Register the run as live before the claim makes it visible to recovery.
 	s.liveRuns.Store(runID, struct{}{})
 	defer s.liveRuns.Delete(runID)
 
+	run := schedtask.Run{ID: runID, Trigger: pt.trigger}
+	if s.control != nil && pt.trigger == schedtask.RunTriggerManual {
+		run.RequestID = state.RunRequestID
+	}
+
 	claimCtx, claimCancel := s.storageCtx(ctx)
-	claimed, err := s.storage.ClaimRun(claimCtx, state.ID, horai.RunClaim{
-		NextRunAt: state.NextRunAt, RunAt: state.RunAt,
-		StartedAt: startTime.Unix(), RunID: runID, LeaseUntil: startTime.Unix() + leaseSeconds(s.runLease()),
-	})
+	claimed, err := s.claimRun(claimCtx, state, run, startTime.Unix())
 
 	claimCancel()
 
@@ -100,14 +94,7 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 		return
 	}
 
-	// Reflect the claimed transition locally for the remainder of execution.
-	state.Status = horai.TaskStatusRunning
-	state.RunStartedAt = startTime.Unix()
-	state.LastRunID = runID
-	state.UpdatedAt = startTime.Unix()
-
-	// Create execution context with timeout if specified
-	execCtx, cancel := corectx.ApplyTimeout(ctx, task.config.Timeout)
+	execCtx, cancel := corectx.ApplyTimeout(schedtask.ContextWithRun(ctx, run), task.config.Timeout)
 	defer cancel()
 
 	// Execute the task
@@ -121,6 +108,12 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 	endTime := s.opts.clock.Now()
 	duration := endTime.Sub(startTime)
 	success := execErr == nil
+
+	var errorText string
+	if execErr != nil {
+		errorText = execErr.Error()
+	}
+
 	s.metrics.TaskFinished(state.ID, task.config.Priority, duration, execErr)
 
 	// The bookkeeping below must outlive cancellation of ctx. Stop cancels the
@@ -144,10 +137,9 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 			EndedAt:    endTime.Unix(),
 			DurationMs: duration.Milliseconds(),
 			Success:    success,
-		}
-
-		if execErr != nil {
-			history.Error = execErr.Error()
+			Error:      errorText,
+			Trigger:    run.Trigger,
+			RequestID:  run.RequestID,
 		}
 
 		histCtx, histCancel := s.storageCtx(detached)
@@ -203,7 +195,8 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 
 	finished, err := s.storage.FinishRun(recCtx, state.ID, runID, horai.RunResult{
 		StartedAt: startTime.Unix(), EndedAt: endTime.Unix(), NextRunAt: nextRunAt,
-		RunAt: state.RunAt, Schedule: state.Schedule, Success: success,
+		RunAt: state.RunAt, Schedule: state.Schedule, ScheduleRevision: state.ScheduleRevision,
+		Success: success, Error: lastErrorText(errorText),
 	})
 	if err != nil {
 		s.logger.ErrorContext(recCtx, "failed to finish task run", slog.String("task_id", state.ID), slog.Any("error", err))
@@ -220,6 +213,36 @@ func (s *Scheduler) executeTask(ctx context.Context, task *registeredTask, state
 		slog.String("run_id", runID),
 		slog.Duration("duration", duration),
 		slog.Bool("success", success))
+}
+
+// claimRun fences on the occurrence for scheduled and in-process dispatches,
+// and on the observed request and occurrence for stored manual requests.
+func (s *Scheduler) claimRun(ctx context.Context, state *horai.TaskState, run schedtask.Run, startedAt int64) (bool, error) {
+	leaseUntil := startedAt + leaseSeconds(s.runLease())
+	if run.RequestID != "" {
+		return s.control.ClaimRequestedRun(ctx, state.ID, horai.RequestedRunClaim{
+			RequestID: run.RequestID, OneShot: state.OneShot, RunAt: state.RunAt,
+			StartedAt: startedAt, RunID: run.ID, LeaseUntil: leaseUntil,
+		})
+	}
+
+	return s.storage.ClaimRun(ctx, state.ID, horai.RunClaim{
+		NextRunAt: state.NextRunAt, RunAt: state.RunAt,
+		StartedAt: startedAt, RunID: run.ID, LeaseUntil: leaseUntil,
+	})
+}
+
+func lastErrorText(text string) string {
+	characters := 0
+	for offset := range text {
+		if characters == horai.MaxLastErrorLength {
+			return text[:offset]
+		}
+
+		characters++
+	}
+
+	return text
 }
 
 // calculateNextRun computes the next run time based on the cron schedule.
@@ -247,13 +270,27 @@ func (s *Scheduler) calculateNextRun(ctx context.Context, from time.Time, state 
 	return sched.Next(from)
 }
 
-// cleanup removes old history entries.
+// cleanup removes old history and expired instance records.
 func (s *Scheduler) cleanup() {
-	ctx, cancel := s.storageCtx(s.stopCtx)
-	defer cancel()
+	now := s.opts.clock.Now()
 
-	if err := s.history.CleanupHistory(ctx, s.opts.clock.Now().Add(-s.opts.historyRetention).Unix()); err != nil {
+	ctx, cancel := s.storageCtx(s.stopCtx)
+	if err := s.history.CleanupHistory(ctx, now.Add(-s.opts.historyRetention).Unix()); err != nil {
 		s.logger.ErrorContext(ctx, "failed to cleanup history", slog.Any("error", err))
+	}
+
+	cancel()
+
+	if s.control == nil {
+		return
+	}
+
+	opCtx, opCancel := s.storageCtx(s.stopCtx)
+	defer opCancel()
+
+	if err := s.control.DeleteExpiredInstances(opCtx, s.opts.clock.Now().Unix()); err != nil {
+		s.metrics.StorageError("delete_expired_instances")
+		s.logger.ErrorContext(opCtx, "failed to delete expired scheduler instances", slog.Any("error", err))
 	}
 }
 
@@ -265,6 +302,9 @@ func (s *Scheduler) invoke(ctx context.Context, fn schedtask.Func) (err error) {
 			err = errors.New("task panicked")
 		}
 	}()
+
+	s.invocations.Add(1)
+	defer s.invocations.Add(-1)
 
 	return fn(ctx)
 }
