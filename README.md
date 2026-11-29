@@ -5,7 +5,7 @@ import "github.com/altessa-s/go-horai/scheduler"
 ```
 
 Durable periodic and one-shot scheduling with atomic occurrence claims, renewable leases, fenced management, and execution history.
-Consumers own backend clients and lifecycle. Register tasks before or after starting the scheduler. Call Stop to cancel and drain runs.
+The application owns backend clients and lifecycle. Register tasks before or after starting the scheduler. Call Stop to cancel and drain runs.
 
 ```go
 store, err := memory.New()
@@ -38,6 +38,7 @@ within the grace window. Configure the window with `scheduler.WithRunOnStartGrac
 | schedule | Six-field cron, descriptors and time zones | root |
 | query | Typed filters; no text parser | root |
 | scheduler | Lifecycle, dispatch, management, leases and recovery | root |
+| control | Fenced task management, stored run requests and instance status | root |
 | storage/memory | In-process reference persistence | root |
 | storage/sqldb | PostgreSQL and MySQL/MariaDB over caller-owned database/sql | root |
 | storage/redis | RedisJSON and RediSearch; Redis Stack required | storage/redis |
@@ -53,15 +54,52 @@ Management and registration use revision fences, preserving concurrent execution
 A restarted process with the same instance ID recovers its own abandoned runs before lease expiry; active local runs remain protected.
 An abandoned run may execute again: task functions should tolerate retries after process failure. Stored data formats are not compatibility APIs.
 
+## Control plane
+
+Use [`control.Controller`](control/README.md) to manage persisted tasks from a process with no scheduler or task functions.
+It requires the optional `horai.ControlStore` port, implemented by `storage/sqldb` and `storage/memory`. For separate processes,
+use a shared SQL database. The controller supports pause, resume, disable, enable, skip-next-run, schedule overrides and run requests.
+Pass the task's `ConfigRevision` to make a management write conditional. A stale revision returns `horai.ErrRevisionConflict`.
+Pass zero to omit the revision check. A schedule override survives worker restarts and registration until reset.
+
+`RequestRun` accepts one pending request per active or paused task with no unfinished run. An eligible worker that registered
+the task gives the request priority over scheduled dispatch and skip. The request ID stays in `RunRequestID` until the worker
+confirms the finish and moves it to `LastRequestID`.
+A worker that dies before confirming the finish can leave the request to be retried after its run lease expires. Task functions
+can read the stable request ID with `task.RunFromContext` and use it to deduplicate effects across attempts.
+
+When history recording succeeds, `storage/memory` and `storage/sqldb` preserve the `MANUAL` trigger and request ID in the
+history entry. The selected history store determines which fields are available, including when task state and history use
+separate stores. ClickHouse, MongoDB and Redis history entries return an unspecified trigger and an empty request ID.
+To read the latest run for each task on a page, type-assert the selected history store to `horai.LatestHistoryReader` and pass
+the page's task IDs to `LatestHistory`. If the store lacks that port, call `ListHistory` for each task with
+`horai.HistoryPage{Limit: 1}`.
+
+`Controller.Instances` returns scheduler heartbeat records ordered by ID, including records that have expired. Each record
+reports running, leadership and readiness flags, registered and executing task counts, and available slots. For one combined
+status, keep the records for which `InstanceState.Alive` is true. Prefer a leader, then the latest heartbeat, then the smallest
+ID. Use that instance's flags and slot values unchanged, including `-1`, and sum executing tasks across all live instances.
+With no live instance, all flags are false and counts and slots are zero.
+
+Give each scheduler process a distinct instance ID. Reuse an ID only after its predecessor has stopped and drained. A live
+heartbeat record causes a duplicate start to fail with `horai.ErrInstanceIDInUse`. After a crash, the record remains live
+until its expiry, which is three heartbeat intervals from its last update.
+
+Roll out the control plane in this order.
+
+1. Upgrade the database schema with `EnsureSchema`.
+2. Upgrade every task-record writer, including all schedulers and any process using scheduler management methods.
+3. Enable controller writes only after every writer has been upgraded. The library cannot detect older writers.
+
 ## Queries and observability
 
-Filters use a bounded AST with string, int64 and boolean values. Lists return typed cursors; transport signing is the consumer's responsibility.
+Filters use a bounded AST with string, int64 and boolean values. Lists return typed cursors. The application handles transport signing.
 SQL and MongoDB translate filters to backend predicates. Redis pushes exact numeric conjuncts and evaluates the complete filter for parity.
 Clock and Metrics are owned ports. Factories, gRPC, CEL, OpenTelemetry, health integration, and environment configuration stay outside the library.
 
 ## Development
 
 Dependencies point inward: the domain owns ports, the scheduler orchestrates them,
-and storage adapters implement them. Consumers own configuration and startup.
+and storage adapters implement them. The application owns configuration and startup.
 See [Docker tests](integration/docker/README.md) for backend verification.
-The proof command is `make vet && make lint && make test-all && make test-integration && make generate`.
+The proof command is `make vet && make lint && make test-all && make test-integration && make test-integration-docker && make generate`.

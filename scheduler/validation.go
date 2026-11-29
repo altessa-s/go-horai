@@ -21,6 +21,7 @@ func validateOptions(o *options) error {
 		{"tickInterval", o.tickInterval <= 0},
 		{"staleTaskTimeout", o.staleTaskTimeout <= 0},
 		{"cleanupInterval", o.cleanupInterval <= 0},
+		{"heartbeatInterval", o.heartbeatInterval <= 0},
 		{"storageTimeout", o.storageTimeout <= 0},
 		{"historyRetention", o.historyRetention < 0},
 		{"runOnStartGrace", o.runOnStartGrace < 0},

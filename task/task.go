@@ -26,8 +26,9 @@ type Registrar interface {
 
 // Func is the function executed by the scheduler when a task fires.
 // The provided context carries the task's timeout (if [Config.Timeout] is
-// non-zero) and is canceled when the scheduler shuts down. Returning a
-// non-nil error marks the execution as failed in the task history.
+// non-zero) and is canceled when the scheduler shuts down. [RunFromContext]
+// retrieves the execution details when present. Returning a non-nil error
+// marks the execution as failed in the task history.
 type Func func(ctx context.Context) error
 
 // Priority defines the relative execution priority of a scheduled task.

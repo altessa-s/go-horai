@@ -88,7 +88,7 @@ func TestDynamicSmallLimitsAndDecrease(t *testing.T) {
 func TestDynamicTriggerRejectsAtCapacity(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		s := engine(t, store(t), scheduler.WithConcurrencyLimit(func() int { return 1 }))
+		s := engine(t, struct{ horai.Store }{store(t)}, scheduler.WithConcurrencyLimit(func() int { return 1 }))
 		started, finish := make(chan struct{}), make(chan struct{})
 
 		for _, id := range []string{"first", "second", "critical"} {

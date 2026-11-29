@@ -15,6 +15,7 @@ task                             # Registration contract: task configuration and
 schedule                         # Schedule parsing and next-run computation
 query                            # List-filter expressions over task and history fields
 scheduler                        # Engine: dispatch, runs, leases, recovery, management
+control                          # Fenced task management and scheduler instance status
 storage/memory                   # In-memory store
 storage/sqldb                    # PostgreSQL and MySQL/MariaDB store over database/sql
 storage/sqldb/internal/dialect   # SQL text helpers shared by the database/sql dialects
@@ -24,6 +25,7 @@ storage/mongo                    # MongoDB store, nested module
 storage/clickhouse               # ClickHouse history store, nested module
 horaitest                        # Test doubles for consumers
 internal/testhelpers             # Isolated SQL driver fixtures for tests
+internal/transition              # Shared task transition effects
 integration/docker               # Docker-backed integration tests, nested module
 
 # Tooling

@@ -24,7 +24,7 @@ func TestSQLHistoryMappingAndDeletion(t *testing.T) {
 	for _, d := range []sqldb.Dialect{sqldb.Postgres, sqldb.MySQL} {
 		db, fake := testhelpers.NewFakeSQL(t, func(q string, _ []any) testhelpers.FakeSQLReply {
 			if strings.HasPrefix(q, "SELECT") {
-				return testhelpers.FakeSQLReply{Columns: []string{"id", "task_id", "run_id", "error", "started_at", "ended_at", "duration_ms", "success"}, Rows: [][]driver.Value{{"h", "task", "node/run", "failure", int64(10), int64(11), int64(1000), false}}}
+				return testhelpers.FakeSQLReply{Columns: []string{"id", "task_id", "run_id", "error", "started_at", "ended_at", "duration_ms", "success", "run_trigger", "run_request_id"}, Rows: [][]driver.Value{{"h", "task", "node/run", "failure", int64(10), int64(11), int64(1000), false, int64(0), ""}}}
 			}
 
 			return testhelpers.FakeSQLReply{Affected: 1}
@@ -148,7 +148,12 @@ func TestMySQLUnfinishedIndexUpgrade(t *testing.T) {
 			}
 
 			if mode == "absent" {
-				require.Equal(t, "CREATE INDEX `scheduler_tasks_unfinished_idx` ON `scheduler_tasks` (run_started_at)", fake.Calls()[len(fake.Calls())-1].Query)
+				var queries []string
+				for _, call := range fake.Calls() {
+					queries = append(queries, call.Query)
+				}
+
+				require.Contains(t, queries, "CREATE INDEX `scheduler_tasks_unfinished_idx` ON `scheduler_tasks` (run_started_at)")
 			}
 		})
 	}

@@ -64,8 +64,7 @@ var ErrScheduleConflict = errors.New("RunAt and Schedule are mutually exclusive"
 // the configured retry limit attempts. Retrying the call is safe.
 var ErrConcurrentUpdate = errors.New("task was modified concurrently")
 
-// ErrInvalidRunClaim is returned by [RunStore.ClaimRun] implementations, via
-// [RunClaim.Validate], for a claim whose run could never be owned afterwards.
+// ErrInvalidRunClaim indicates that a scheduled or requested run claim has invalid fields.
 var ErrInvalidRunClaim = errors.New("invalid run claim")
 
 // ErrConcurrencyLimit indicates that a manual trigger could not acquire a dynamic slot.
@@ -73,3 +72,18 @@ var ErrConcurrencyLimit = errors.New("concurrency limit reached")
 
 // ErrInvalidArgument indicates an invalid public storage argument.
 var ErrInvalidArgument = errors.New("invalid argument")
+
+// ErrRevisionConflict indicates that a configuration precondition differs from the stored revision.
+var ErrRevisionConflict = errors.New("task configuration revision conflict")
+
+// ErrInvalidTransition indicates a management operation was refused by the task's state.
+var ErrInvalidTransition = errors.New("task state does not allow the operation")
+
+// ErrTaskOneShot indicates that a schedule change was requested for a one-shot task.
+var ErrTaskOneShot = errors.New("task is one-shot")
+
+// ErrTaskPaused indicates the operation was refused because the task is paused.
+var ErrTaskPaused = errors.New("task is paused")
+
+// ErrInstanceIDInUse indicates that a live scheduler instance already holds the requested ID.
+var ErrInstanceIDInUse = errors.New("scheduler instance ID is in use by a live process")

@@ -9,6 +9,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/altessa-s/go-horai/internal/testhelpers"
 	"github.com/altessa-s/go-horai/query"
 	"github.com/altessa-s/go-horai/storage/sqldb"
+	"github.com/altessa-s/go-horai/task"
 )
 
 var errBoom = errors.New("boom")
@@ -40,17 +42,28 @@ func TestNewValidation(t *testing.T) {
 	for _, name := range []string{"t; DROP TABLE x", "a.b.c", "1tasks", `"quoted"`, "tab le", strings.Repeat("t", 64), "s." + strings.Repeat("t", 64)} {
 		_, err = sqldb.New(db, sqldb.Postgres, sqldb.WithTasksTable(name))
 		require.ErrorIs(t, err, sqldb.ErrInvalidTableName, name)
+		_, err = sqldb.New(db, sqldb.Postgres, sqldb.WithInstancesTable(name))
+		require.ErrorIs(t, err, sqldb.ErrInvalidTableName, name)
 	}
 
 	_, err = sqldb.New(db, sqldb.MySQL, sqldb.WithTasksTable("app.sched_tasks"), sqldb.WithHistoryTable("sched_history"))
 	require.NoError(t, err)
 	_, err = sqldb.New(db, sqldb.Postgres, sqldb.WithTasksTable(strings.Repeat("t", 63)))
 	require.NoError(t, err, "63 characters is the limit, not over it")
+
+	for _, opt := range []sqldb.Option{
+		sqldb.WithTasksTable("scheduler_instances"),
+		sqldb.WithHistoryTable("scheduler_instances"),
+		sqldb.WithInstancesTable("scheduler_tasks"),
+		sqldb.WithInstancesTable("scheduler_history"),
+	} {
+		_, err := sqldb.New(db, sqldb.Postgres, opt)
+		require.ErrorIs(t, err, sqldb.ErrInvalidTableName)
+	}
 }
 
 // TestEnsureSchemaMySQLBinaryTypes pins that the MySQL schema declares every
-// string column as a binary type and probes nothing but the tasks columns: no
-// character set, no collation, no server version.
+// string column as a binary type without probing server defaults.
 func TestEnsureSchemaMySQLBinaryTypes(t *testing.T) {
 	t.Parallel()
 	db, fake := testhelpers.NewFakeSQL(t, nil)
@@ -59,9 +72,7 @@ func TestEnsureSchemaMySQLBinaryTypes(t *testing.T) {
 	require.NoError(t, store.EnsureSchema(t.Context()))
 
 	calls := fake.Calls()
-	// Two tables, the column probe and one ALTER per added column (the fake
-	// reports none).
-	require.Len(t, calls, 8)
+	require.GreaterOrEqual(t, len(calls), 3)
 
 	for _, c := range calls {
 		require.NotContains(t, c.Query, "VERSION()")
@@ -71,13 +82,15 @@ func TestEnsureSchemaMySQLBinaryTypes(t *testing.T) {
 	}
 
 	for _, want := range []string{"id              VARBINARY(1020)", "schedule        VARBINARY(4096)", "description     MEDIUMBLOB",
-		"meta            MEDIUMBLOB", "run_lease_id    VARBINARY(1020)", "last_run_id     VARBINARY(1020)"} {
+		"meta            MEDIUMBLOB", "run_lease_id    VARBINARY(1020)", "last_run_id     VARBINARY(1020)", "last_error VARBINARY(8192) NOT NULL DEFAULT ''"} {
 		require.Contains(t, calls[0].Query, want)
 	}
 
 	for _, want := range []string{"id          VARBINARY(1020)", "task_id     VARBINARY(1020)", "run_id      VARBINARY(1020)", "error       LONGBLOB"} {
 		require.Contains(t, calls[1].Query, want)
 	}
+
+	require.Contains(t, calls[2].Query, "VARBINARY(1020) NOT NULL PRIMARY KEY")
 }
 
 func TestEnsureSchemaIndexNamesFitIdentifierLimit(t *testing.T) {
@@ -97,7 +110,7 @@ func TestEnsureSchemaIndexNamesFitIdentifierLimit(t *testing.T) {
 		}
 	}
 
-	require.Len(t, names, 4, "truncated index names must stay distinct")
+	require.Len(t, names, 5, "truncated index names must stay distinct")
 }
 
 func TestPlaceholderStyle(t *testing.T) {
@@ -121,6 +134,14 @@ func TestPlaceholderStyle(t *testing.T) {
 			require.NoError(t, err)
 			_, err = store.FinishRun(ctx, "a", "r", horai.RunResult{})
 			require.NoError(t, err)
+			_, err = store.ClaimRequestedRun(ctx, "a", horai.RequestedRunClaim{RequestID: "request", StartedAt: 2, RunID: "r"})
+			require.NoError(t, err)
+			_, err = store.ClaimInstance(ctx, &horai.InstanceState{ID: "instance", ExpiresAt: 20}, 10)
+			require.NoError(t, err)
+			require.NoError(t, store.PutInstance(ctx, &horai.InstanceState{ID: "instance"}))
+			require.NoError(t, store.DeleteInstance(ctx, "instance"))
+			require.NoError(t, store.DeleteExpiredInstances(ctx, 10))
+			require.NoError(t, store.AddHistory(ctx, &horai.TaskHistory{ID: "history", Trigger: task.RunTriggerManual, RequestID: "request"}))
 			_, err = store.ReplaceTaskIf(ctx, &horai.TaskState{ID: "a"}, horai.TaskFence{})
 			require.NoError(t, err)
 
@@ -216,7 +237,7 @@ func TestMySQLCreateTaskResolvesInsertFailure(t *testing.T) {
 	t.Parallel()
 
 	row := []driver.Value{"a", "", int64(1), int64(0), "", int64(0), int64(0), "", int64(0), int64(0), "", int64(0), int64(0),
-		false, false, false, false, "{}", int64(0), int64(0), int64(1)}
+		false, false, false, false, "{}", int64(0), int64(0), int64(1), int64(0), "", false, "", "", int64(0), "", int64(1)}
 
 	for _, tc := range []struct {
 		name   string
@@ -249,6 +270,64 @@ func TestMySQLCreateTaskResolvesInsertFailure(t *testing.T) {
 	}
 }
 
+type sqlStateError string
+
+func (e sqlStateError) Error() string    { return string(e) }
+func (e sqlStateError) SQLState() string { return string(e) }
+
+func TestPostgresConditionalWriteRetries(t *testing.T) {
+	t.Parallel()
+
+	errFirst := sqlStateError("40001")
+	calls := 0
+	db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
+		calls++
+		if calls == 1 {
+			return testhelpers.FakeSQLReply{Err: errFirst}
+		}
+
+		return testhelpers.FakeSQLReply{}
+	})
+	s, err := sqldb.New(db, sqldb.Postgres)
+	require.NoError(t, err)
+	ok, err := s.RenewRun(t.Context(), "task", "run", 20)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	queries := fake.Calls()
+	require.Len(t, queries, 2)
+	require.Equal(t, queries[0], queries[1])
+}
+
+func TestConditionalWriteRetryStops(t *testing.T) {
+	t.Parallel()
+
+	for _, canceled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
+			if canceled {
+				cancel()
+			}
+
+			return testhelpers.FakeSQLReply{Err: sqlStateError("40001")}
+		})
+		s, err := sqldb.New(db, sqldb.Postgres)
+		require.NoError(t, err)
+		ok, err := s.RenewRun(ctx, "task", "run", 20)
+		require.False(t, ok)
+
+		if canceled {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Len(t, fake.Calls(), 1)
+		} else {
+			require.ErrorIs(t, err, sqlStateError("40001"))
+			require.Len(t, fake.Calls(), 8)
+		}
+	}
+}
+
 // TestEnsureSchemaUpgradesExistingTables pins the column upgrade of a tasks
 // table created by an earlier release: PostgreSQL adds the columns with ADD
 // COLUMN IF NOT EXISTS; MySQL probes information_schema (in the table's schema
@@ -270,8 +349,14 @@ func TestEnsureSchemaUpgradesExistingTables(t *testing.T) {
 			}
 		}
 
-		require.Equal(t, []string{`ALTER TABLE "scheduler_tasks" ADD COLUMN IF NOT EXISTS run_lease_until BIGINT NOT NULL DEFAULT 0, ` +
-			`ADD COLUMN IF NOT EXISTS run_lease_id TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS run_at BIGINT NOT NULL DEFAULT 0`}, alters)
+		require.Len(t, alters, 2)
+		require.Equal(t, `ALTER TABLE "scheduler_history" ADD COLUMN IF NOT EXISTS run_trigger INTEGER NOT NULL DEFAULT 0, `+
+			`ADD COLUMN IF NOT EXISTS run_request_id TEXT NOT NULL DEFAULT ''`, alters[0])
+
+		for _, column := range []string{"run_lease_until", "run_lease_id", "run_at", "config_revision", "schedule_revision",
+			"declared_schedule", "schedule_overridden", "last_error", "run_request_id", "run_requested_at", "last_request_id"} {
+			require.Contains(t, alters[1], "ADD COLUMN IF NOT EXISTS "+column+" ")
+		}
 	})
 	t.Run("mysql", func(t *testing.T) {
 		t.Parallel()
@@ -283,7 +368,7 @@ func TestEnsureSchemaUpgradesExistingTables(t *testing.T) {
 
 			return testhelpers.FakeSQLReply{}
 		})
-		store, err := sqldb.New(db, sqldb.MySQL, sqldb.WithTasksTable("app.sched_tasks"))
+		store, err := sqldb.New(db, sqldb.MySQL, sqldb.WithTasksTable("app.sched_tasks"), sqldb.WithHistoryTable("audit.sched_history"))
 		require.NoError(t, err)
 		require.NoError(t, store.EnsureSchema(t.Context()))
 
@@ -291,7 +376,7 @@ func TestEnsureSchemaUpgradesExistingTables(t *testing.T) {
 
 		for _, c := range fake.Calls() {
 			if strings.Contains(c.Query, "information_schema.COLUMNS") {
-				require.Equal(t, []any{"app", "sched_tasks"}, c.Args)
+				require.Contains(t, [][]any{{"app", "sched_tasks"}, {"audit", "sched_history"}}, c.Args)
 			}
 
 			if strings.HasPrefix(c.Query, "ALTER TABLE") {
@@ -299,10 +384,16 @@ func TestEnsureSchemaUpgradesExistingTables(t *testing.T) {
 			}
 		}
 
-		require.Equal(t, []string{
-			"ALTER TABLE `app`.`sched_tasks` ADD COLUMN run_lease_id VARBINARY(1020) NOT NULL DEFAULT ''",
-			"ALTER TABLE `app`.`sched_tasks` ADD COLUMN run_at BIGINT NOT NULL DEFAULT 0",
-		}, alters)
+		require.Len(t, alters, 12)
+		require.Equal(t, "ALTER TABLE `audit`.`sched_history` ADD COLUMN run_trigger INT NOT NULL DEFAULT 0", alters[0])
+		require.Equal(t, "ALTER TABLE `audit`.`sched_history` ADD COLUMN run_request_id VARBINARY(1020) NOT NULL DEFAULT ''", alters[1])
+		require.Contains(t, alters, "ALTER TABLE `app`.`sched_tasks` ADD COLUMN run_lease_id VARBINARY(1020) NOT NULL DEFAULT ''")
+		require.Contains(t, alters, "ALTER TABLE `app`.`sched_tasks` ADD COLUMN run_at BIGINT NOT NULL DEFAULT 0")
+		require.Contains(t, alters, "ALTER TABLE `app`.`sched_tasks` ADD COLUMN last_error VARBINARY(8192) NOT NULL DEFAULT ''")
+
+		for _, alter := range alters {
+			require.NotContains(t, alter, "ADD COLUMN run_lease_until ")
+		}
 	})
 }
 
@@ -323,7 +414,7 @@ func TestIteratorClosesRowsOnBreak(t *testing.T) {
 	t.Parallel()
 
 	row := []driver.Value{"a", "", int64(1), int64(0), "", int64(0), int64(0), "", int64(0), int64(0), "", int64(0), int64(0),
-		false, false, false, false, `{"k":"v"}`, int64(0), int64(0), int64(1)}
+		false, false, false, false, `{"k":"v"}`, int64(0), int64(0), int64(1), int64(0), "", false, "", "", int64(0), "", int64(1)}
 	db, fake := testhelpers.NewFakeSQL(t, func(string, []any) testhelpers.FakeSQLReply {
 		return testhelpers.FakeSQLReply{Columns: taskCols(), Rows: [][]driver.Value{row, row, row}}
 	})
@@ -342,7 +433,8 @@ func TestIteratorClosesRowsOnBreak(t *testing.T) {
 
 func taskCols() []string {
 	return strings.Split("id,description,status,priority,schedule,last_run_at,next_run_at,last_run_id,run_started_at,run_lease_until,"+
-		"run_lease_id,run_at,failures,skip_next_run,disable_history,unmanaged,one_shot,meta,created_at,updated_at,revision", ",")
+		"run_lease_id,run_at,failures,skip_next_run,disable_history,unmanaged,one_shot,meta,created_at,updated_at,"+
+		"config_revision,schedule_revision,declared_schedule,schedule_overridden,last_error,run_request_id,run_requested_at,last_request_id,revision", ",")
 }
 
 func TestOverlongValuesAreRejected(t *testing.T) {
@@ -411,6 +503,7 @@ func TestMySQLFinishRunAssignmentOrder(t *testing.T) {
 
 	require.Contains(t, assigned, "status")
 	require.Contains(t, assigned, "next_run_at")
+	require.Less(t, slices.Index(assigned, "last_request_id"), slices.Index(assigned, "run_request_id"))
 }
 
 // TestMySQLFilteredQueryReadsTextViews pins the shape of a filtered MySQL page

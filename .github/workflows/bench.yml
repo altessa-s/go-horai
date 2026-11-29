@@ -15,6 +15,7 @@ jobs:
   regression:
     name: Benchmark regression
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -26,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: "**/go.sum"
@@ -34,13 +35,10 @@ jobs:
       - name: Compare benchmarks against the base branch
         env:
           BASE_REF: ${{ github.base_ref }}
-          # Shared runners are noisy: only a significant increase above
-          # BENCH_THRESHOLD fails. The script's header documents its defaults.
           BENCH_REPORT: benchstat.txt
-          # Shared runners are noisy: the same commit has measured from -23%
-          # to +40% sec/op between runs, so the local default of 20% fails on
-          # noise here.
-          BENCH_THRESHOLD: "50"
+          # Allow more timing variation on shared runners. The script
+          # re-measures timing regressions and uses 20% for allocations.
+          BENCH_TIME_THRESHOLD: "50"
         run: bash .github/scripts/bench-regression.sh "origin/${BASE_REF}"
 
       - name: Upload benchstat report
