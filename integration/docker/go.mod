@@ -11,9 +11,9 @@ require (
 	github.com/altessa-s/go-horai/storage/mongo v0.0.0
 	github.com/altessa-s/go-horai/storage/redis v0.0.0
 	github.com/altessa-s/go-tlsutils v0.2.3
-	github.com/go-sql-driver/mysql v1.10.2
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/redis/go-redis/v9 v9.24.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	go.mongodb.org/mongo-driver/v2 v2.10.1

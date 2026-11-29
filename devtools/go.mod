@@ -8,7 +8,7 @@ require (
 	github.com/golangci/golangci-lint/v2 v2.15.0
 	github.com/mibk/dupl v1.1.0
 	github.com/securego/gosec/v2 v2.30.0
-	golang.org/x/perf v0.0.0-20261009192801-be2c69fb417e
+	golang.org/x/perf v0.0.0-20261117185222-4febdb082b2c
 	golang.org/x/vuln v1.10.0
 )
 
