@@ -216,6 +216,7 @@ func TestSecondRequestRun(t *testing.T) {
 
 	// The first request is held unfinished: accepted, then executing.
 	_, err = r.ctl.RequestRun(t.Context(), "task", 0)
+	require.ErrorIs(t, err, horai.ErrRunPending)
 	require.ErrorIs(t, err, horai.ErrTaskAlreadyDispatched)
 	require.ErrorIs(t, err, horai.ErrInvalidTransition)
 
@@ -225,6 +226,8 @@ func TestSecondRequestRun(t *testing.T) {
 	require.True(t, won)
 
 	_, err = r.ctl.RequestRun(t.Context(), "task", 0)
+	require.ErrorIs(t, err, horai.ErrRunInProgress)
+	require.NotErrorIs(t, err, horai.ErrRunPending)
 	require.ErrorIs(t, err, horai.ErrTaskAlreadyDispatched, "an executing request still holds the task")
 
 	stored := r.get()
@@ -261,18 +264,24 @@ func TestTwoRequestRunsWithOneBarrier(t *testing.T) {
 		func() error { return collectRequest(r, &mu, &ids) },
 	)
 
+	require.Len(t, ids, 1)
+
 	var refused int
 
 	for _, err := range []error{errA, errB} {
 		if err != nil {
 			require.ErrorIs(t, err, horai.ErrTaskAlreadyDispatched)
+			require.ErrorIs(t, err, horai.ErrRunPending)
+
+			var pending *horai.RunPendingError
+			require.ErrorAs(t, err, &pending)
+			require.Equal(t, ids[0], pending.RequestID)
 
 			refused++
 		}
 	}
 
 	require.Equal(t, 1, refused)
-	require.Len(t, ids, 1)
 	require.Equal(t, ids[0], r.get().RunRequestID)
 }
 
@@ -477,6 +486,7 @@ func TestStateRuleSeesTheRunProtocol(t *testing.T) {
 
 		_, err := r.ctl.RequestRun(t.Context(), "task", before.ConfigRevision)
 		require.ErrorIs(t, err, horai.ErrTaskAlreadyDispatched)
+		require.ErrorIs(t, err, horai.ErrRunInProgress)
 		require.Empty(t, r.get().RunRequestID)
 	})
 
