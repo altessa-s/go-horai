@@ -204,10 +204,11 @@ func (c *Controller) ResetSchedule(ctx context.Context, id string, expected int6
 	})
 }
 
-// RequestRun stores a run request that a scheduler process executes as a manual run. The request ID is in the
-// returned snapshot's RunRequestID. ConfigRevision is not changed. A paused task accepts a request. A completed or
-// disabled task, a task that already holds a request and a task with an unfinished run are refused; the last two
-// fail with [horai.ErrTaskAlreadyDispatched].
+// RequestRun stores a manual run request and returns its ID in the snapshot's RunRequestID.
+// It leaves ConfigRevision unchanged and accepts requests for paused tasks.
+// It refuses completed and disabled tasks, then checks for an unfinished run ([horai.ErrRunInProgress])
+// before a waiting request ([horai.ErrRunPending]). Use errors.As to read the waiting request's ID
+// from [*horai.RunPendingError]. Both outcomes match [horai.ErrTaskAlreadyDispatched].
 func (c *Controller) RequestRun(ctx context.Context, id string, expected int64) (*horai.TaskState, error) {
 	requestID := rand.Text()
 
@@ -217,8 +218,10 @@ func (c *Controller) RequestRun(ctx context.Context, id string, expected int64) 
 			return refuse(horai.ErrTaskCompleted)
 		case state.Status == horai.TaskStatusDisabled:
 			return refuse(horai.ErrTaskDisabled)
-		case state.RunRequestID != "" || state.RunStartedAt != 0:
-			return refuse(horai.ErrTaskAlreadyDispatched)
+		case state.RunStartedAt != 0:
+			return refuse(horai.ErrRunInProgress)
+		case state.RunRequestID != "":
+			return refuse(&horai.RunPendingError{RequestID: state.RunRequestID})
 		}
 
 		transition.RequestRun(state, requestID, now)

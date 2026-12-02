@@ -62,14 +62,16 @@ use a shared SQL database. The controller supports pause, resume, disable, enabl
 Pass the task's `ConfigRevision` to make a management write conditional. A stale revision returns `horai.ErrRevisionConflict`.
 Pass zero to omit the revision check. A schedule override survives worker restarts and registration until reset.
 
-`RequestRun` accepts one pending request per active or paused task with no unfinished run. An eligible worker that registered
-the task gives the request priority over scheduled dispatch and skip. The request ID stays in `RunRequestID` until the worker
-confirms the finish and moves it to `LastRequestID`.
+`RequestRun` accepts one pending request per active or paused task with no unfinished run. The accepted snapshot exposes
+the ID in `RunRequestID`. A repeat call returns a `*horai.RunPendingError` carrying the waiting request's ID, or
+`horai.ErrRunInProgress` if a run has started and is unfinished. An eligible worker that registered the task gives the request
+priority over scheduled dispatch and skip. The ID stays in `RunRequestID` until the worker confirms the finish and moves it
+to `LastRequestID`.
 A worker that dies before confirming the finish can leave the request to be retried after its run lease expires. Task functions
 can read the stable request ID with `task.RunFromContext` and use it to deduplicate effects across attempts.
 
-When history recording succeeds, `storage/memory` and `storage/sqldb` preserve the `MANUAL` trigger and request ID in the
-history entry. The selected history store determines which fields are available, including when task state and history use
+When history recording succeeds, `storage/memory` and `storage/sqldb` preserve the `MANUAL` trigger and the corresponding
+`TaskHistory.RequestID`. The selected history store determines which fields are available, including when task state and history use
 separate stores. ClickHouse, MongoDB and Redis history entries return an unspecified trigger and an empty request ID.
 To read the latest run for each task on a page, type-assert the selected history store to `horai.LatestHistoryReader` and pass
 the page's task IDs to `LatestHistory`. If the store lacks that port, call `ListHistory` for each task with

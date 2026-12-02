@@ -681,17 +681,36 @@ func TestControlProcesses(t *testing.T) {
 
 func controlRequestToHistory(t *testing.T, f controlFixture) {
 	t.Helper()
-	a := f.worker(t, controlChildSpec{WorkerID: "a", Schedule: controlHourly})
-	a.wait(t, "running")
-	b := f.worker(t, controlChildSpec{WorkerID: "b", Schedule: controlHourly})
-	b.wait(t, "running")
+	a := f.worker(t, controlChildSpec{WorkerID: "a", Schedule: controlHourly, HoldStart: true})
+	a.wait(t, "registered")
+	b := f.worker(t, controlChildSpec{WorkerID: "b", Schedule: controlHourly, HoldStart: true})
+	b.wait(t, "registered")
+
+	ctl, err := control.New(f.store)
+	require.NoError(t, err)
 
 	request := f.request(t, controlJob)
+
+	_, err = ctl.RequestRun(t.Context(), controlJob, request.ConfigRevision)
+	require.ErrorIs(t, err, horai.ErrRunPending)
+
+	var pending *horai.RunPendingError
+	require.ErrorAs(t, err, &pending)
+	require.Equal(t, request.RunRequestID, pending.RequestID)
+
+	a.signal(t, "start")
+	b.signal(t, "start")
+
 	executing := f.awaitState(t, controlJob, func(s *horai.TaskState) bool { return s.RunStartedAt != 0 })
 	require.Equal(t, request.RunRequestID, executing.RunRequestID)
 	require.Empty(t, executing.LastRequestID)
 	require.Equal(t, horai.TaskStatusRunning, executing.Status)
-	f.finish(t, request.RunRequestID, horai.TaskStatusActive, a, b)
+
+	_, err = ctl.RequestRun(t.Context(), controlJob, request.ConfigRevision)
+	require.ErrorIs(t, err, horai.ErrRunInProgress)
+	require.NotErrorIs(t, err, horai.ErrRunPending)
+
+	f.finish(t, pending.RequestID, horai.TaskStatusActive, a, b)
 }
 
 func (f controlFixture) request(t *testing.T, id string) *horai.TaskState {
