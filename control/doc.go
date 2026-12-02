@@ -41,7 +41,7 @@
 //   - SkipNextRun: completed.
 //   - SetSchedule: completed, one-shot ([horai.ErrTaskOneShot]).
 //   - ResetSchedule: completed, one-shot.
-//   - RequestRun: completed, disabled, then a stored request or an unfinished run ([horai.ErrTaskAlreadyDispatched]).
+//   - RequestRun: completed, disabled, an unfinished run ([horai.ErrRunInProgress]), then a waiting request ([horai.ErrRunPending]).
 //
 // Disabling a disabled task is accepted and counts as a configuration write; every other repeated transition is
 // refused.

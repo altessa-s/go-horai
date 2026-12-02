@@ -4,7 +4,10 @@
 
 package horai
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrTaskAlreadyRegistered is returned when Register finds the task ID
 // already registered on the same scheduler instance.
@@ -47,7 +50,26 @@ var ErrTaskCompleted = errors.New("task is completed")
 // already has a dispatch queued or running. Each task holds at most one
 // dispatch slot, so the trigger is rejected rather than queued behind the
 // in-flight run; retry once the current run finishes.
+// It also matches the more specific [ErrRunPending] and [ErrRunInProgress] outcomes from RequestRun.
 var ErrTaskAlreadyDispatched = errors.New("task already dispatched")
+
+// ErrRunPending indicates that RequestRun found a stored request waiting to be claimed.
+var ErrRunPending = fmt.Errorf("horai: a run request is pending: %w", ErrTaskAlreadyDispatched)
+
+// ErrRunInProgress indicates that RequestRun found an unfinished run.
+var ErrRunInProgress = fmt.Errorf("horai: a run is in progress: %w", ErrTaskAlreadyDispatched)
+
+// RunPendingError reports the request that was already waiting when RequestRun refused a new request.
+type RunPendingError struct {
+	// RequestID is the ID of the waiting request.
+	RequestID string
+}
+
+// Error returns the pending request error message.
+func (e *RunPendingError) Error() string { return ErrRunPending.Error() }
+
+// Unwrap returns [ErrRunPending].
+func (e *RunPendingError) Unwrap() error { return ErrRunPending }
 
 // ErrNotReady is returned by the scheduler Trigger method when a readiness probe
 // is configured and it returns false, indicating that subsystems are not yet ready.

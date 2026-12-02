@@ -310,21 +310,32 @@ func TestOneShotRefusesScheduleOperations(t *testing.T) {
 func TestRequestRunRefusals(t *testing.T) {
 	t.Parallel()
 
-	for name, mutate := range map[string]func(*horai.TaskState){
-		"stored request": func(s *horai.TaskState) { s.RunRequestID = "earlier"; s.RunRequestedAt = epoch.Unix() },
-		"unfinished run": func(s *horai.TaskState) { s.RunStartedAt = epoch.Unix() - 5; s.LastRunID = "run" },
+	for _, tt := range []struct {
+		name   string
+		mutate func(*horai.TaskState)
+		want   error
+	}{
+		{"stored request", func(s *horai.TaskState) { s.RunRequestID = "earlier"; s.RunRequestedAt = epoch.Unix() }, horai.ErrRunPending},
+		{"scheduled run", func(s *horai.TaskState) { s.RunStartedAt = epoch.Unix() - 5; s.LastRunID = "run" }, horai.ErrRunInProgress},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			r := newRig(t)
-			before := r.add(mutate)
+			before := r.add(tt.mutate)
 
 			got, err := r.ctl.RequestRun(t.Context(), "task", 0)
+			require.ErrorIs(t, err, tt.want)
 			require.ErrorIs(t, err, horai.ErrInvalidTransition)
 			require.ErrorIs(t, err, horai.ErrTaskAlreadyDispatched)
 			require.Nil(t, got)
 			require.Equal(t, before, r.get())
+
+			if tt.want == horai.ErrRunPending {
+				var pending *horai.RunPendingError
+				require.ErrorAs(t, err, &pending)
+				require.Equal(t, before.RunRequestID, pending.RequestID)
+			}
 		})
 	}
 }

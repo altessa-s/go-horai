@@ -60,10 +60,14 @@ Checks apply in the order listed, after the revision check. Every operation firs
 | `SkipNextRun` | completed | `SkipNextRun` set. |
 | `SetSchedule` | completed; one-shot | Overrides the schedule, sets `NextRunAt` to the next activation, advances `ScheduleRevision`. Status unchanged. |
 | `ResetSchedule` | completed; one-shot | Restores the declared schedule when overridden, completing the task when it has no future activation; otherwise changes no schedule field. |
-| `RequestRun` | completed; disabled; a stored request or an unfinished run (`horai.ErrTaskAlreadyDispatched`) | Stores a request ID in `RunRequestID`. A paused task accepts it. |
+| `RequestRun` | completed, disabled, unfinished run (`horai.ErrRunInProgress`), waiting request (`horai.ErrRunPending`), in that order | Returns the accepted ID in `RunRequestID`. A paused task accepts it. |
+
+Use `errors.As` to read the waiting request's ID from `*horai.RunPendingError`. Both run refusals match
+`horai.ErrTaskAlreadyDispatched` through `errors.Is`. Match the accepted or waiting ID against `horai.TaskHistory.RequestID`
+to find the run in a history store that records request IDs.
 
 The specific sentinels are `ErrTaskUnmanaged`, `ErrTaskCompleted`, `ErrTaskDisabled`, `ErrTaskPaused`, `ErrTaskNotPaused`,
-`ErrTaskNotDisabled`, `ErrTaskOneShot` and `ErrTaskAlreadyDispatched`. Disabling a disabled task is accepted and counts as a
+`ErrTaskNotDisabled`, `ErrTaskOneShot`, `ErrRunInProgress` and `ErrRunPending`. Disabling a disabled task is accepted and counts as a
 configuration write; every other repeated status transition (`Pause`, `Resume`, `Enable`) is refused. `SkipNextRun`, `SetSchedule` with
 the text already effective and `ResetSchedule` on a task that is not overridden are accepted again and still advance `ConfigRevision`.
 
