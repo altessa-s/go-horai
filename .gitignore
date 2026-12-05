@@ -49,3 +49,12 @@ vendor/
 
 tmp/
 /plans/
+
+# Working notes: kept on the local disk only, never committed.
+/BUGS.md
+/TODO.md
+/PLAN*.md
+/HANDOFF*.md
+/BACKLOG*.md
+/ROADMAP.md
+/TECHDEBT*.md
