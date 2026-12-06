@@ -7,7 +7,7 @@ toolchain go1.27.4
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
 	github.com/altessa-s/go-atlas-core v0.5.0
-	github.com/altessa-s/go-horai v0.4.0
+	github.com/altessa-s/go-horai v0.4.1
 	github.com/stretchr/testify v1.12.1
 )
 

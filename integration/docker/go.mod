@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
-	github.com/altessa-s/go-horai v0.4.0
+	github.com/altessa-s/go-horai v0.4.1
 	github.com/altessa-s/go-horai/storage/clickhouse v0.4.0
 	github.com/altessa-s/go-horai/storage/mongo v0.4.0
 	github.com/altessa-s/go-horai/storage/redis v0.4.0
