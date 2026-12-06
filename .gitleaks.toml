@@ -10,12 +10,3 @@ title = "go-horai"
 
 [extend]
 useDefault = true
-
-[allowlist]
-description = "Verified synthetic fixtures and documentation placeholders"
-paths = [
-    # Local tooling directory (ignored by .gitignore, holds local worktrees):
-    # never committed, may contain documentation examples.
-    '''\.claude/.*''',
-]
-regexes = []
