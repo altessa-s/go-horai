@@ -10,7 +10,7 @@ require (
 	github.com/altessa-s/go-horai/storage/clickhouse v0.4.1
 	github.com/altessa-s/go-horai/storage/mongo v0.4.1
 	github.com/altessa-s/go-horai/storage/redis v0.4.1
-	github.com/altessa-s/go-tlsutils v0.3.1
+	github.com/altessa-s/go-tlsutils v0.3.2
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/redis/go-redis/v9 v9.24.1
@@ -84,11 +84,11 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
 
 replace github.com/altessa-s/go-horai => ../..
