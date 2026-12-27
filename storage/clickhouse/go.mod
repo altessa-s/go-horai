@@ -2,11 +2,11 @@ module github.com/altessa-s/go-horai/storage/clickhouse
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
-	github.com/altessa-s/go-atlas-core v0.5.0
+	github.com/altessa-s/go-atlas-core v0.5.2
 	github.com/altessa-s/go-horai v0.4.1
 	github.com/stretchr/testify v1.12.1
 )
@@ -26,7 +26,7 @@ require (
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )
 
 replace github.com/altessa-s/go-horai => ../..
