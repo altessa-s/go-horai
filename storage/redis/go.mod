@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/altessa-s/go-atlas-core v0.5.1
+	github.com/altessa-s/go-atlas-core v0.5.2
 	github.com/altessa-s/go-horai v0.4.1
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
